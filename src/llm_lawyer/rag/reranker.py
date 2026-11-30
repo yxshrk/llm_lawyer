@@ -18,9 +18,11 @@ from typing import TypeVar
 
 from llm_lawyer.config import get_settings
 from llm_lawyer.rag.embeddings import (
-    _voyage as _voyage_client,
-    _voyage_on_cooldown,
     _trip_breaker,
+    _voyage_on_cooldown,
+)
+from llm_lawyer.rag.embeddings import (
+    _voyage as _voyage_client,
 )
 
 logger = logging.getLogger(__name__)

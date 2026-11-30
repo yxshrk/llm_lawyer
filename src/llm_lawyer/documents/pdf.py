@@ -1,13 +1,10 @@
+"""PDF text extraction with PyMuPDF — one block per text region, with its
+0-indexed page and bbox so citations can be highlighted on the page."""
 from dataclasses import dataclass
 
 import pymupdf
 
-
-@dataclass
-class ParsedBlock:
-    page: int  # 0-indexed
-    text: str
-    bbox: list[float]  # [x0, y0, x1, y1]
+from llm_lawyer.rag.chunker import ParsedBlock
 
 
 @dataclass

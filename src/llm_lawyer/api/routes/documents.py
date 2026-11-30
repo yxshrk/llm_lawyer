@@ -1,11 +1,22 @@
+"""Document upload, listing and deletion.
+
+Upload pipeline: parse (PDF/DOCX) → chunk → contextualise + embed
+(:mod:`llm_lawyer.rag.ingest`) → store the original in Supabase Storage →
+persist document + chunks + audit event in one transaction. If that commit
+fails, the stored blob is deleted so no orphan is left behind.
+"""
+from __future__ import annotations
+
+import asyncio
 import hashlib
 import uuid
-from datetime import datetime, timezone
-from typing import Annotated
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
 from llm_lawyer.db.models import Chunk, Document, Email
@@ -13,11 +24,13 @@ from llm_lawyer.db.session import SessionDep
 from llm_lawyer.documents import docx as docx_mod
 from llm_lawyer.documents import pdf as pdf_mod
 from llm_lawyer.documents import storage
-from llm_lawyer.rag import chunker as chunker_mod
-from llm_lawyer.rag import contextualizer as ctx_mod
-from llm_lawyer.rag import embeddings as embed_mod
+from llm_lawyer.rag import chunker, ingest
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+
+PDF_MIME = "application/pdf"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+MIME_TO_TYPE = {PDF_MIME: "pdf", DOCX_MIME: "docx"}
 
 
 class EmailPreview(BaseModel):
@@ -48,6 +61,26 @@ class DocumentOut(BaseModel):
     created_at: str | None = None
     last_opened_at: str | None = None
 
+    @classmethod
+    def of(cls, d: Document, chunk_count: int, **extra: object) -> DocumentOut:
+        return cls(
+            id=d.id,
+            case_id=d.case_id,
+            email_id=d.email_id,
+            title=d.title,
+            author=d.author,
+            source_type=d.source_type,
+            production_type=d.production_type,
+            storage_path=d.storage_path,
+            mime=d.mime,
+            page_count=d.page_count,
+            sha256=d.sha256,
+            chunk_count=chunk_count,
+            created_at=d.created_at.isoformat() if d.created_at else None,
+            last_opened_at=d.last_opened_at.isoformat() if d.last_opened_at else None,
+            **extra,
+        )
+
 
 class DocumentListOut(BaseModel):
     items: list[DocumentOut]
@@ -55,21 +88,36 @@ class DocumentListOut(BaseModel):
     offset: int
 
 
-MIME_TO_TYPE = {
-    "application/pdf": "pdf",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
-}
+def _detect_type(content_type: str | None, filename: str) -> tuple[str, str]:
+    """Return (source_type, mime) from the declared type, else the extension."""
+    if content_type in MIME_TO_TYPE:
+        return MIME_TO_TYPE[content_type], content_type
+    name = filename.lower()
+    if name.endswith(".pdf"):
+        return "pdf", PDF_MIME
+    if name.endswith(".docx"):
+        return "docx", DOCX_MIME
+    raise HTTPException(415, f"Unsupported content-type: {content_type}")
 
 
-def _to_chunker_blocks(blocks) -> list[chunker_mod.ParsedBlock]:
-    out = []
-    for b in blocks:
-        out.append(
-            chunker_mod.ParsedBlock(
-                page=b.page, text=b.text, bbox=getattr(b, "bbox", None)
-            )
-        )
-    return out
+def _parse(data: bytes, source_type: str) -> tuple[list[chunker.ParsedBlock], int | None, str | None]:
+    """CPU-bound; callers run it in a worker thread."""
+    if source_type == "pdf":
+        pdf = pdf_mod.parse_pdf(data)
+        return pdf.blocks, pdf.page_count, pdf.author
+    doc = docx_mod.parse_docx(data)
+    return doc.blocks, None, doc.author
+
+
+async def _chunk_counts(session: AsyncSession, doc_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+    if not doc_ids:
+        return {}
+    rows = await session.execute(
+        select(Chunk.document_id, func.count())
+        .where(Chunk.document_id.in_(doc_ids))
+        .group_by(Chunk.document_id)
+    )
+    return dict(rows.tuples().all())
 
 
 @router.post("", response_model=DocumentOut)
@@ -77,86 +125,42 @@ async def upload_document(
     session: SessionDep,
     file: Annotated[UploadFile, File(...)],
     case_id: Annotated[uuid.UUID | None, Form()] = None,
-    production_type: Annotated[str, Form()] = "own",
+    production_type: Annotated[Literal["own", "opposing"], Form()] = "own",
 ) -> DocumentOut:
-    if production_type not in {"own", "opposing"}:
-        production_type = "own"
     data = await file.read()
     if not data:
         raise HTTPException(400, "Empty file")
 
-    mime = file.content_type or "application/octet-stream"
-    source_type = MIME_TO_TYPE.get(mime)
-    if source_type is None:
-        # Fall back to extension sniff
-        name = (file.filename or "").lower()
-        if name.endswith(".pdf"):
-            source_type, mime = "pdf", "application/pdf"
-        elif name.endswith(".docx"):
-            source_type, mime = "docx", (
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            )
-        else:
-            raise HTTPException(415, f"Unsupported content-type: {mime}")
-
+    source_type, mime = _detect_type(file.content_type, file.filename or "")
     sha = hashlib.sha256(data).hexdigest()
     doc_id = uuid.uuid4()
     filename = file.filename or f"{doc_id}.{source_type}"
     storage_path = f"{doc_id}/{filename}"
 
-    # 1. Parse
-    if source_type == "pdf":
-        parsed = pdf_mod.parse_pdf(data)
-        page_count = parsed.page_count
-        blocks = parsed.blocks
-        author = parsed.author
-    else:
-        parsed_docx = docx_mod.parse_docx(data)
-        page_count = None
-        blocks = parsed_docx.blocks
-        author = parsed_docx.author
-
+    try:
+        blocks, page_count, author = await asyncio.to_thread(_parse, data, source_type)
+    except Exception as e:
+        raise HTTPException(422, f"Could not parse {source_type.upper()}: {type(e).__name__}") from e
     if not blocks:
-        raise HTTPException(422, "No extractable text in document")
+        raise HTTPException(422, "No extractable text in document (scanned PDFs need OCR)")
 
-    # 2. Chunk
-    chunks = chunker_mod.chunk_blocks(_to_chunker_blocks(blocks))
+    chunks = chunker.chunk_blocks(blocks)
     if not chunks:
         raise HTTPException(422, "Chunker produced no chunks")
 
-    # 2b. Contextual Retrieval — one LLM call per doc generates a 1-2
-    # sentence situating context per chunk. Prepended before embedding so
-    # short chunks (e.g. "The package is ready") inherit the document-level
-    # context (who sent it, when, why it matters). Graceful no-op on LLM
-    # failure — we still embed the raw chunks and fall back to the
-    # pre-contextual behaviour.
-    full_doc_text = "\n\n".join(b.text for b in blocks)
-    contexts = await ctx_mod.generate_contexts(
-        document_title=filename,
-        document_text=full_doc_text,
-        chunks=[(c.ordinal, c.text) for c in chunks],
-    )
-    embed_inputs = ctx_mod.apply_contexts([c.text for c in chunks], contexts)
-
-    # 3. Embed (batch) — runs in a thread so we don't block the loop.
     try:
-        embeddings = await embed_mod.embed_documents(embed_inputs)
+        prepared = await ingest.prepare_chunks(
+            filename, "\n\n".join(b.text for b in blocks), chunks
+        )
     except Exception as e:
-        raise HTTPException(
-            503, f"Embedding service failed: {type(e).__name__}"
-        ) from e
+        raise HTTPException(503, f"Embedding service failed: {type(e).__name__}") from e
 
-    # 4. Upload to storage (async wrappers; ensure bucket exists first).
     await storage.ensure_bucket()
     try:
         await storage.upload_bytes(storage_path, data, mime)
     except Exception as e:
-        raise HTTPException(
-            503, f"Storage upload failed: {type(e).__name__}"
-        ) from e
+        raise HTTPException(503, f"Storage upload failed: {type(e).__name__}") from e
 
-    # 5. Persist. If commit fails, roll back the storage object so we never
-    # leave an orphaned blob with no DB row.
     doc = Document(
         id=doc_id,
         case_id=case_id,
@@ -169,21 +173,23 @@ async def upload_document(
         page_count=page_count,
         sha256=sha,
     )
-    session.add(doc)
-    for c, emb in zip(chunks, embeddings):
-        session.add(
-            Chunk(
-                document_id=doc_id,
-                page=c.page,
-                ordinal=c.ordinal,
-                text=c.text,
-                context=contexts.get(c.ordinal),
-                bbox=c.bbox,
-                embedding=emb,
-                token_count=c.token_count,
-            )
-        )
     try:
+        session.add(doc)
+        await session.flush()
+        await ingest.persist_chunks(session, doc_id, prepared)
+        await audit.log_event(
+            session,
+            action="document_uploaded",
+            case_id=case_id,
+            document_id=doc_id,
+            summary=f"{filename} · {len(chunks)} chunks · {production_type}",
+            metadata={
+                "source_type": source_type,
+                "sha256": sha,
+                "production_type": production_type,
+                "embedding_model": prepared.embeddings.model,
+            },
+        )
         await session.commit()
     except Exception as e:
         await session.rollback()
@@ -192,52 +198,7 @@ async def upload_document(
             503, f"Database commit failed; storage rolled back: {type(e).__name__}"
         ) from e
 
-    # Populate the BM25 tsvector column for new chunks (Postgres computes it).
-    # Done after commit so the rows exist.
-    from sqlalchemy import text as _sql_text
-    await session.execute(
-        _sql_text(
-            "UPDATE chunks SET ts = "
-            "setweight(to_tsvector('english', coalesce(context, '')), 'A') || "
-            "setweight(to_tsvector('english', coalesce(text, '')), 'B') "
-            "WHERE document_id = :did"
-        ),
-        {"did": str(doc_id)},
-    )
-    await session.commit()
-
-    # Audit log in a separate commit — the document is now visible to the FK.
-    try:
-        await audit.log_event(
-            session,
-            action="document_uploaded",
-            case_id=case_id,
-            document_id=doc_id,
-            summary=f"{filename} · {len(chunks)} chunks · {production_type}",
-            metadata={"source_type": source_type, "sha256": sha, "production_type": production_type},
-        )
-        await session.commit()
-    except Exception:
-        await session.rollback()
-        # audit is best-effort; never block an otherwise successful upload.
-
-    return DocumentOut(
-        id=doc.id,
-        case_id=doc.case_id,
-        email_id=doc.email_id,
-        title=doc.title,
-        author=doc.author,
-        source_type=doc.source_type,
-        production_type=doc.production_type,
-        storage_path=doc.storage_path,
-        mime=doc.mime,
-        page_count=doc.page_count,
-        sha256=doc.sha256,
-        chunk_count=len(chunks),
-        signed_url=storage.signed_url(storage_path),
-        created_at=doc.created_at.isoformat() if doc.created_at else None,
-        last_opened_at=doc.last_opened_at.isoformat() if doc.last_opened_at else None,
-    )
+    return DocumentOut.of(doc, len(chunks), signed_url=storage.signed_url(storage_path))
 
 
 @router.get("", response_model=DocumentListOut)
@@ -246,40 +207,19 @@ async def list_documents(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> DocumentListOut:
-    stmt = (
-        select(Document)
-        .order_by(Document.created_at.desc())
-        .limit(limit)
-        .offset(offset)
-    )
-    docs = (await session.execute(stmt)).scalars().all()
-    items: list[DocumentOut] = []
-    for d in docs:
-        # count chunks
-        cnt = (
+    docs = list(
+        (
             await session.execute(
-                select(Chunk.id).where(Chunk.document_id == d.id)
+                select(Document).order_by(Document.created_at.desc()).limit(limit).offset(offset)
             )
-        ).all()
-        items.append(
-            DocumentOut(
-                id=d.id,
-                case_id=d.case_id,
-                email_id=d.email_id,
-                title=d.title,
-                author=d.author,
-                source_type=d.source_type,
-                production_type=d.production_type,
-                storage_path=d.storage_path,
-                mime=d.mime,
-                page_count=d.page_count,
-                sha256=d.sha256,
-                chunk_count=len(cnt),
-                created_at=d.created_at.isoformat() if d.created_at else None,
-                last_opened_at=d.last_opened_at.isoformat() if d.last_opened_at else None,
-            )
-        )
-    return DocumentListOut(items=items, limit=limit, offset=offset)
+        ).scalars()
+    )
+    counts = await _chunk_counts(session, [d.id for d in docs])
+    return DocumentListOut(
+        items=[DocumentOut.of(d, counts.get(d.id, 0)) for d in docs],
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.delete("/{document_id}")
@@ -287,28 +227,20 @@ async def delete_document(session: SessionDep, document_id: uuid.UUID) -> dict:
     doc = await session.get(Document, document_id)
     if doc is None:
         raise HTTPException(404, "Not found")
-    storage_path = doc.storage_path
-    case_id = doc.case_id
-    title = doc.title
-    await session.delete(doc)  # cascades to chunks, memos, redactions
+    storage_path, case_id, title = doc.storage_path, doc.case_id, doc.title
+    await session.delete(doc)  # chunks, memos, redactions cascade
+    await audit.log_event(
+        session,
+        action="document_deleted",
+        case_id=case_id,
+        actor="lawyer",
+        summary=f"deleted: {title}",
+        metadata={"document_id": str(document_id)},
+    )
     await session.commit()
-    # Best-effort blob cleanup — skip virtual email/ paths.
+    # Virtual email/ paths have no blob. delete_object logs its own failures.
     if storage_path and not storage_path.startswith("email/"):
-        try:
-            await storage.delete_object(storage_path)
-        except Exception:
-            pass
-    try:
-        await audit.log_event(
-            session,
-            action="document_deleted",
-            case_id=case_id,
-            actor="lawyer",
-            summary=f"deleted: {title}",
-        )
-        await session.commit()
-    except Exception:
-        await session.rollback()
+        await storage.delete_object(storage_path)
     return {"ok": True, "id": str(document_id)}
 
 
@@ -317,22 +249,13 @@ async def get_document(session: SessionDep, document_id: uuid.UUID) -> DocumentO
     doc = await session.get(Document, document_id)
     if doc is None:
         raise HTTPException(404, "Not found")
-    cnt = (
-        await session.execute(
-            select(Chunk.id).where(Chunk.document_id == doc.id)
-        )
-    ).all()
-    # Update last_opened timestamp on read
-    doc.last_opened_at = datetime.now(timezone.utc)
+    counts = await _chunk_counts(session, [doc.id])
+    doc.last_opened_at = datetime.now(UTC)
     await session.commit()
 
-    # Email-sourced docs have a virtual storage_path with no blob. Skip
-    # signed_url generation (it would fail) and attach the email body so
-    # the frontend can render text directly.
-    is_email = doc.source_type == "email" or (
-        doc.storage_path or ""
-    ).startswith("email/")
-    signed = None if is_email else storage.signed_url(doc.storage_path)
+    # Email-sourced docs have a virtual storage_path with no blob: skip the
+    # signed URL and inline the email body for the frontend to render.
+    is_email = doc.source_type == "email" or (doc.storage_path or "").startswith("email/")
     email_preview = None
     if is_email and doc.email_id:
         e = await session.get(Email, doc.email_id)
@@ -344,22 +267,9 @@ async def get_document(session: SessionDep, document_id: uuid.UUID) -> DocumentO
                 body=e.body,
                 timestamp=e.timestamp.isoformat() if e.timestamp else None,
             )
-
-    return DocumentOut(
-        id=doc.id,
-        case_id=doc.case_id,
-        email_id=doc.email_id,
-        title=doc.title,
-        author=doc.author,
-        source_type=doc.source_type,
-        production_type=doc.production_type,
-        storage_path=doc.storage_path,
-        mime=doc.mime,
-        page_count=doc.page_count,
-        sha256=doc.sha256,
-        chunk_count=len(cnt),
-        signed_url=signed,
+    return DocumentOut.of(
+        doc,
+        counts.get(doc.id, 0),
+        signed_url=None if is_email else storage.signed_url(doc.storage_path),
         email=email_preview,
-        created_at=doc.created_at.isoformat() if doc.created_at else None,
-        last_opened_at=doc.last_opened_at.isoformat() if doc.last_opened_at else None,
     )

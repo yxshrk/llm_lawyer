@@ -1,14 +1,12 @@
+"""DOCX text extraction. DOCX has no native page concept, so every block is
+page 0 with no bbox; table cells are extracted row by row after the body
+paragraphs so contract schedules and exhibits aren't silently dropped."""
 import io
 from dataclasses import dataclass
 
 import docx as python_docx
 
-
-@dataclass
-class ParsedBlock:
-    page: int  # DOCX has no native page concept — always 0 for now
-    text: str
-    bbox: list[float] | None
+from llm_lawyer.rag.chunker import ParsedBlock
 
 
 @dataclass
@@ -22,14 +20,12 @@ def parse_docx(data: bytes) -> ParsedDocx:
     blocks: list[ParsedBlock] = []
     for para in doc.paragraphs:
         text = (para.text or "").strip()
-        if not text:
-            continue
-        blocks.append(ParsedBlock(page=0, text=text, bbox=None))
-    author = None
-    try:
-        author = (doc.core_properties.author or None) or None
-        if author is not None:
-            author = author.strip() or None
-    except Exception:
-        pass
+        if text:
+            blocks.append(ParsedBlock(page=0, text=text, bbox=None))
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
+            if cells:
+                blocks.append(ParsedBlock(page=0, text=" | ".join(cells), bbox=None))
+    author = (doc.core_properties.author or "").strip() or None
     return ParsedDocx(blocks=blocks, author=author)

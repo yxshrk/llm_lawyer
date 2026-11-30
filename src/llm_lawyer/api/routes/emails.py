@@ -2,16 +2,17 @@ import hashlib
 import logging
 import uuid
 from datetime import datetime
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from llm_lawyer.db.models import Case, Chunk, Document, Email
+from llm_lawyer import audit
+from llm_lawyer.db.models import Case, Document, Email
 from llm_lawyer.db.session import SessionDep
-from llm_lawyer.rag import chunker as chunker_mod
-from llm_lawyer.rag import contextualizer as ctx_mod
-from llm_lawyer.rag import embeddings as embed_mod
+from llm_lawyer.rag import chunker, ingest
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,7 @@ class EmailIn(BaseModel):
     subject: str | None = None
     body: str | None = None
     timestamp: datetime | None = None
-    production_type: str = "own"
+    production_type: Literal["own", "opposing"] = "own"
 
 
 class AttachmentOut(BaseModel):
@@ -53,7 +54,6 @@ async def create_email(
     c = await session.get(Case, case_id)
     if c is None:
         raise HTTPException(404, "Case not found")
-    pt = body.production_type if body.production_type in {"own", "opposing"} else "own"
     e = Email(
         case_id=case_id,
         from_addr=body.from_addr,
@@ -61,7 +61,7 @@ async def create_email(
         subject=body.subject,
         body=body.body,
         timestamp=body.timestamp,
-        production_type=pt,
+        production_type=body.production_type,
     )
     session.add(e)
     await session.flush()
@@ -146,45 +146,29 @@ def _email_to_text(e: Email) -> str:
     return "\n".join(parts)
 
 
-async def _materialize_email_as_document(session, email: Email) -> Document | None:
-    """Create a Document row backed by an email so emails flow through the
-    Pipeline 1 (redaction) + Pipeline 2 (Q&A) infrastructure. Idempotent —
-    if a Document already exists for this email, returns it unchanged."""
+async def _materialize_email_as_document(
+    session: AsyncSession, email: Email
+) -> Document | None:
+    """Create a Document backed by an email so it flows through the same
+    redaction / Q&A / opposing pipelines as uploads. Idempotent — returns the
+    existing Document if there is one. Returns None if embedding fails."""
     existing = (
-        await session.execute(
-            select(Document).where(Document.email_id == email.id)
-        )
+        await session.execute(select(Document).where(Document.email_id == email.id))
     ).scalar_one_or_none()
     if existing is not None:
         return existing
 
     text = _email_to_text(email)
-    if not text.strip():
-        return None
-
-    blocks = [chunker_mod.ParsedBlock(page=0, text=text, bbox=None)]
-    chunks = chunker_mod.chunk_blocks(blocks)
+    chunks = chunker.chunk_blocks([chunker.ParsedBlock(page=0, text=text, bbox=None)])
     if not chunks:
         return None
-
-    # Contextual Retrieval — generate per-chunk context from the full email
-    # body so short emails ("The package is ready") inherit sender/recipient
-    # /subject/date context at embedding time.
-    contexts = await ctx_mod.generate_contexts(
-        document_title=email.subject or "(no subject)",
-        document_text=text,
-        chunks=[(c.ordinal, c.text) for c in chunks],
-    )
-    embed_inputs = ctx_mod.apply_contexts([c.text for c in chunks], contexts)
-
     try:
-        embeddings = await embed_mod.embed_documents(embed_inputs)
-    except Exception as ex:
+        prepared = await ingest.prepare_chunks(email.subject or "(no subject)", text, chunks)
+    except Exception as ex:  # noqa: BLE001 — the email row is still saved; materialise later
         logger.warning("embed failed for email %s: %s", email.id, ex)
         return None
 
-    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    title = (email.subject or "(no subject)")[:140] + f" · {email.from_addr or 'unknown'}"
+    title = f"{(email.subject or '(no subject)')[:140]} · {email.from_addr or 'unknown'}"
     doc = Document(
         case_id=email.case_id,
         email_id=email.id,
@@ -194,37 +178,11 @@ async def _materialize_email_as_document(session, email: Email) -> Document | No
         storage_path=f"email/{email.id}",  # virtual path; nothing stored in blob
         mime="text/plain",
         page_count=1,
-        sha256=sha,
+        sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
     )
     session.add(doc)
     await session.flush()
-    doc_chunks_added = 0
-    for c, emb in zip(chunks, embeddings):
-        doc_chunks_added += 1
-        session.add(
-            Chunk(
-                document_id=doc.id,
-                page=c.page,
-                ordinal=c.ordinal,
-                text=c.text,
-                context=contexts.get(c.ordinal),
-                bbox=c.bbox,
-                embedding=emb,
-                token_count=c.token_count,
-            )
-        )
-    await session.flush()
-    # Populate the BM25 tsvector for this document's new chunks.
-    from sqlalchemy import text as _sql_text
-    await session.execute(
-        _sql_text(
-            "UPDATE chunks SET ts = "
-            "setweight(to_tsvector('english', coalesce(context, '')), 'A') || "
-            "setweight(to_tsvector('english', coalesce(text, '')), 'B') "
-            "WHERE document_id = :did"
-        ),
-        {"did": str(doc.id)},
-    )
+    await ingest.persist_chunks(session, doc.id, prepared)
     return doc
 
 
@@ -237,7 +195,7 @@ async def materialize_email(
         raise HTTPException(404, "Email not found")
     doc = await _materialize_email_as_document(session, e)
     if doc is None:
-        raise HTTPException(422, "Could not materialize — empty body")
+        raise HTTPException(503, "Could not materialize — embedding service unavailable")
     await session.commit()
     return {"email_id": str(email_id), "document_id": str(doc.id)}
 
@@ -246,8 +204,8 @@ async def materialize_email(
 async def materialize_all_emails(
     case_id: uuid.UUID,
     session: SessionDep,
-    production_type: str | None = None,
-    limit: int = 50,
+    production_type: Literal["own", "opposing"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict:
     """Backfill: for every email in the case (optionally filtered by side),
     create a Document if one doesn't already exist. Returns counts.
@@ -276,5 +234,13 @@ async def delete_email(
     if e is None or e.case_id != case_id:
         raise HTTPException(404, "Email not found")
     await session.delete(e)
+    await audit.log_event(
+        session,
+        action="email_deleted",
+        case_id=case_id,
+        target_type="email",
+        target_id=str(email_id),
+        summary=f"deleted email: {(e.subject or '(no subject)')[:80]}",
+    )
     await session.commit()
     return {"ok": True}
