@@ -63,8 +63,11 @@ class Settings(BaseSettings):
     relevancy_low_threshold: float = 0.30
 
     # RAG
+    # These are the live chunker defaults — ``chunk_blocks()`` resolves its
+    # target/overlap from here when the caller doesn't pass them explicitly.
+    # Overlap is 80, not 50: 50 was a stale value from when nothing read these.
     chunk_size_tokens: int = 500
-    chunk_overlap_tokens: int = 50
+    chunk_overlap_tokens: int = 80
     retrieval_top_k: int = 8
 
     # CORS

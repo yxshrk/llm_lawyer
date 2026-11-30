@@ -22,6 +22,8 @@ from functools import lru_cache
 
 import tiktoken
 
+from llm_lawyer.config import get_settings
+
 
 @dataclass
 class ParsedBlock:
@@ -114,8 +116,8 @@ class _Piece:
 
 def chunk_blocks(
     blocks: list[ParsedBlock],
-    target_tokens: int = 500,
-    overlap_tokens: int = 80,
+    target_tokens: int | None = None,
+    overlap_tokens: int | None = None,
 ) -> list[Chunk]:
     """Pack parsed blocks into chunks using sentence-aware recursive splitting.
 
@@ -123,7 +125,18 @@ def chunk_blocks(
     target), then pieces are greedily packed into chunks up to target_tokens.
     Overlap is carried between chunks by re-emitting trailing sentences that
     cover ~overlap_tokens.
+
+    ``target_tokens``/``overlap_tokens`` default to ``chunk_size_tokens`` and
+    ``chunk_overlap_tokens`` from settings (500/80). They used to be hardcoded
+    here while the settings sat unread, which meant changing the config changed
+    nothing — the classic way to think you've tuned a parameter when you
+    haven't. Settings are now the single place these values live.
     """
+    s = get_settings()
+    if target_tokens is None:
+        target_tokens = s.chunk_size_tokens
+    if overlap_tokens is None:
+        overlap_tokens = s.chunk_overlap_tokens
     pieces: list[_Piece] = []
     for b in blocks:
         text = b.text.strip()
