@@ -17,7 +17,8 @@ jobs:
       postgres:
         image: pgvector/pgvector:pg16
         env:
-          POSTGRES_PASSWORD: postgres
+          # Throwaway service container: trust auth, so no credential lives in the repo.
+          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: llm_lawyer_test
         ports: ["5432:5432"]
         options: >-
@@ -26,8 +27,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/llm_lawyer_test
-      TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/llm_lawyer_test
+      DATABASE_URL: postgresql+asyncpg://postgres@localhost:5432/llm_lawyer_test
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres@localhost:5432/llm_lawyer_test
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
