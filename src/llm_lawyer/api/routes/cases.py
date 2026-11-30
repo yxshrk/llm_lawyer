@@ -1,9 +1,13 @@
+"""Cases (matters) and their Case Context Memo entries."""
+from __future__ import annotations
+
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer.db.models import Case, Document, Memory
 from llm_lawyer.db.session import SessionDep
@@ -12,7 +16,7 @@ router = APIRouter(prefix="/cases", tags=["cases"])
 
 
 class CaseIn(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=512)
     client_name: str | None = None
     matter_type: str | None = None
     description: str | None = None
@@ -29,7 +33,7 @@ class CaseOut(BaseModel):
 
 
 class MemoryIn(BaseModel):
-    kind: str
+    kind: str = Field(min_length=1, max_length=64)
     content: str
 
 
@@ -50,12 +54,45 @@ async def create_case(body: CaseIn, session: SessionDep) -> CaseOut:
     )
     session.add(case)
     await session.commit()
+    return _case_out(case)
+
+
+async def _counts(
+    session: AsyncSession, case_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, tuple[int, int]]:
+    """(document_count, memory_count) per case in two grouped queries."""
+    if not case_ids:
+        return {}
+    docs = dict(
+        (
+            await session.execute(
+                select(Document.case_id, func.count())
+                .where(Document.case_id.in_(case_ids))
+                .group_by(Document.case_id)
+            )
+        ).tuples().all()
+    )
+    mems = dict(
+        (
+            await session.execute(
+                select(Memory.case_id, func.count())
+                .where(Memory.case_id.in_(case_ids))
+                .group_by(Memory.case_id)
+            )
+        ).tuples().all()
+    )
+    return {cid: (docs.get(cid, 0), mems.get(cid, 0)) for cid in case_ids}
+
+
+def _case_out(c: Case, counts: tuple[int, int] = (0, 0)) -> CaseOut:
     return CaseOut(
-        id=case.id,
-        name=case.name,
-        client_name=case.client_name,
-        matter_type=case.matter_type,
-        description=case.description,
+        id=c.id,
+        name=c.name,
+        client_name=c.client_name,
+        matter_type=c.matter_type,
+        description=c.description,
+        document_count=counts[0],
+        memory_count=counts[1],
     )
 
 
@@ -64,31 +101,11 @@ async def list_cases(
     session: SessionDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[CaseOut]:
-    rows = (
-        await session.execute(
-            select(Case).order_by(Case.created_at.desc()).limit(limit)
-        )
-    ).scalars().all()
-    out: list[CaseOut] = []
-    for c in rows:
-        doc_count = (
-            await session.execute(select(Document.id).where(Document.case_id == c.id))
-        ).all()
-        mem_count = (
-            await session.execute(select(Memory.id).where(Memory.case_id == c.id))
-        ).all()
-        out.append(
-            CaseOut(
-                id=c.id,
-                name=c.name,
-                client_name=c.client_name,
-                matter_type=c.matter_type,
-                description=c.description,
-                document_count=len(doc_count),
-                memory_count=len(mem_count),
-            )
-        )
-    return out
+    rows = list(
+        (await session.execute(select(Case).order_by(Case.created_at.desc()).limit(limit))).scalars()
+    )
+    counts = await _counts(session, [c.id for c in rows])
+    return [_case_out(c, counts[c.id]) for c in rows]
 
 
 @router.get("/{case_id}", response_model=CaseOut)
@@ -96,21 +113,7 @@ async def get_case(case_id: uuid.UUID, session: SessionDep) -> CaseOut:
     c = await session.get(Case, case_id)
     if c is None:
         raise HTTPException(404, "Case not found")
-    doc_count = (
-        await session.execute(select(Document.id).where(Document.case_id == c.id))
-    ).all()
-    mem_count = (
-        await session.execute(select(Memory.id).where(Memory.case_id == c.id))
-    ).all()
-    return CaseOut(
-        id=c.id,
-        name=c.name,
-        client_name=c.client_name,
-        matter_type=c.matter_type,
-        description=c.description,
-        document_count=len(doc_count),
-        memory_count=len(mem_count),
-    )
+    return _case_out(c, (await _counts(session, [c.id]))[c.id])
 
 
 @router.get("/{case_id}/memories", response_model=list[MemoryOut])
@@ -173,14 +176,14 @@ async def delete_memory(
 async def list_case_documents(
     case_id: uuid.UUID,
     session: SessionDep,
-    production_type: Annotated[str | None, Query()] = None,
+    production_type: Literal["own", "opposing"] | None = None,
 ) -> list[dict]:
     stmt = (
         select(Document)
         .where(Document.case_id == case_id)
         .order_by(Document.created_at.desc())
     )
-    if production_type in {"own", "opposing"}:
+    if production_type is not None:
         stmt = stmt.where(Document.production_type == production_type)
     rows = (await session.execute(stmt)).scalars().all()
     return [

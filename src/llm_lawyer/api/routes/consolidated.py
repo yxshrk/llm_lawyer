@@ -42,7 +42,7 @@ from llm_lawyer.db.models import (
     Redaction,
     RedactionChallenge,
 )
-from llm_lawyer.db.session import SessionDep, SessionLocal
+from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
 
@@ -258,7 +258,7 @@ def _format_for_prompt(agg: dict) -> str:
 @router.post("/{case_id}/consolidated/stream")
 async def stream_consolidated(case_id: uuid.UUID):
     async def gen():
-        async with SessionLocal() as session:
+        async with new_session() as session:
             case = await session.get(Case, case_id)
             if case is None:
                 yield json.dumps(
