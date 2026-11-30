@@ -10,15 +10,12 @@ import {
   type Redaction,
   type StrengthsWeaknesses,
 } from "../lib/api";
-import { cn } from "../lib/utils";
+import { cn, errorMessage, isAbort } from "../lib/utils";
 import { Loader } from "../components/Loader";
 import { PdfViewer } from "../components/PdfViewer";
 import { EmailViewer } from "../components/EmailViewer";
-import {
-  ActivityConsole,
-  useActivityLog,
-  type ActivityEvent,
-} from "../components/ActivityConsole";
+import { ActivityConsole, type ActivityEvent } from "../components/ActivityConsole";
+import { useActivityLog } from "../lib/useActivityLog";
 
 type RightTab = "redactions" | "chat" | "memo" | "sw" | "opposing";
 
@@ -60,8 +57,8 @@ export default function ReviewPage() {
       setDoc(d);
       setRedactions(r);
       setNotFound(false);
-    } catch (e: any) {
-      const msg = e?.message ?? "";
+    } catch (e: unknown) {
+      const msg = errorMessage(e, "");
       if (msg.startsWith("404")) {
         setNotFound(true);
       } else {
@@ -110,7 +107,9 @@ export default function ReviewPage() {
         } else if (ev.type === "batch_done") {
           pushEvent({
             kind: "result",
-            label: `Batch ${ev.batch} produced ${ev.created} flag${ev.created === 1 ? "" : "s"}`,
+            label:
+              `Batch ${ev.batch} produced ${ev.created} flag${ev.created === 1 ? "" : "s"}` +
+              (ev.rejected ? ` · ${ev.rejected} unverifiable span${ev.rejected === 1 ? "" : "s"} dropped` : ""),
             detail: ev.provider ? `via ${ev.provider}` : undefined,
             badge: "RED",
           });
@@ -130,9 +129,9 @@ export default function ReviewPage() {
           pushEvent({ kind: "error", label: ev.message, badge: "RED" });
         }
       }
-    } catch (e: any) {
-      if (e?.name !== "AbortError") {
-        pushEvent({ kind: "error", label: e?.message ?? "Redaction stream failed", badge: "RED" });
+    } catch (e: unknown) {
+      if (!isAbort(e)) {
+        pushEvent({ kind: "error", label: errorMessage(e, "Redaction stream failed"), badge: "RED" });
       }
     } finally {
       setRunningReds(false);
@@ -470,13 +469,13 @@ function ChatPanel({ docId }: { docId: string }) {
     try {
       const res = await api.chat(msg, {
         document_id: docId,
-        conversation_id: convId as any,
+        conversation_id: convId,
       });
       setConvId(res.conversation_id);
       setLastUsage(res.usage);
       setMessages((m) => [...m, { role: "assistant", content: res.reply }]);
-    } catch (e: any) {
-      setMessages((m) => [...m, { role: "assistant", content: "Error: " + e.message }]);
+    } catch (e: unknown) {
+      setMessages((m) => [...m, { role: "assistant", content: "Error: " + errorMessage(e) }]);
     } finally {
       setSending(false);
       setTimeout(() => listRef.current?.scrollTo({ top: listRef.current.scrollHeight }), 10);
@@ -594,8 +593,8 @@ function MemoPanel({
           pushEvent({ kind: "error", label: ev.message, badge: "MEMO" });
         }
       }
-    } catch (e: any) {
-      pushEvent({ kind: "error", label: e?.message ?? "Memo stream failed", badge: "MEMO" });
+    } catch (e: unknown) {
+      pushEvent({ kind: "error", label: errorMessage(e, "Memo stream failed"), badge: "MEMO" });
     } finally {
       setBusy(false);
       setAnyRunning(false);
@@ -711,8 +710,8 @@ function RunOpposingButton({
           pushEvent({ kind: "error", label: ev.message, badge: "OPP" });
         }
       }
-    } catch (e: any) {
-      pushEvent({ kind: "error", label: e?.message ?? "Opposing stream failed", badge: "OPP" });
+    } catch (e: unknown) {
+      pushEvent({ kind: "error", label: errorMessage(e, "Opposing stream failed"), badge: "OPP" });
     } finally {
       setBusy(false);
       setAnyRunning(false);
@@ -838,8 +837,8 @@ function SWPanel({ docId }: { docId: string }) {
     setBusy(true);
     try {
       setSw(await api.generateSW(docId));
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e: unknown) {
+      alert(errorMessage(e));
     } finally {
       setBusy(false);
     }

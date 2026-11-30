@@ -9,17 +9,13 @@ import {
   type Email,
   type Memory,
 } from "../lib/api";
-import { cn } from "../lib/utils";
+import { cn, errorMessage } from "../lib/utils";
 import { EmailModal } from "../components/EmailModal";
-import { GmailConnector } from "../components/GmailConnector";
 import { UploadStepper } from "../components/UploadStepper";
 import { Loader } from "../components/Loader";
 import { QaPanel } from "../components/QaPanel";
-import {
-  ActivityConsole,
-  useActivityLog,
-  type ActivityEvent,
-} from "../components/ActivityConsole";
+import { ActivityConsole, type ActivityEvent } from "../components/ActivityConsole";
+import { useActivityLog } from "../lib/useActivityLog";
 import type { AuditEvent } from "../lib/api";
 
 type TopTab = "ours" | "opposing" | "context" | "qa" | "history" | "consolidated";
@@ -83,8 +79,8 @@ export default function CasePage() {
       const d = await api.uploadDocumentWithType(file, caseId, productionType);
       await new Promise((r) => setTimeout(r, 400));
       navigate(`/cases/${caseId}/documents/${d.id}`);
-    } catch (e: any) {
-      alert("Upload failed: " + e.message);
+    } catch (e: unknown) {
+      alert("Upload failed: " + errorMessage(e));
     } finally {
       setUploading(false);
     }
@@ -138,8 +134,8 @@ export default function CasePage() {
           pushEvent({ kind: "error", label: ev.message, badge: "REL" });
         }
       }
-    } catch (e: any) {
-      pushEvent({ kind: "error", label: e?.message ?? "Relevancy stream failed", badge: "REL" });
+    } catch (e: unknown) {
+      pushEvent({ kind: "error", label: errorMessage(e, "Relevancy stream failed"), badge: "REL" });
     } finally {
       setAnyRunning(false);
       await refresh();
@@ -599,15 +595,17 @@ function EmailsTable({
     e.preventDefault();
     setSaving(true);
     try {
-      const payload: any = { ...form, production_type: side };
-      if (!payload.timestamp) delete payload.timestamp;
-      else payload.timestamp = new Date(payload.timestamp).toISOString();
-      await api.createEmail(caseId, payload);
+      const { timestamp, ...rest } = form;
+      await api.createEmail(caseId, {
+        ...rest,
+        production_type: side,
+        ...(timestamp ? { timestamp: new Date(timestamp).toISOString() } : {}),
+      });
       setForm({ from_addr: "", to_addrs: "", subject: "", body: "", timestamp: "" });
       setAdding(false);
       await onChanged();
-    } catch (e: any) {
-      alert("Save failed: " + e.message);
+    } catch (e: unknown) {
+      alert("Save failed: " + errorMessage(e));
     } finally {
       setSaving(false);
     }
@@ -615,7 +613,6 @@ function EmailsTable({
 
   return (
     <div>
-      <GmailConnector />
       <div className="mb-4 flex items-center gap-3">
         <button
           onClick={() => setAdding((v) => !v)}
@@ -815,8 +812,8 @@ function ConsolidatedTab({ caseId }: { caseId: string }) {
           setModel(ev.model ?? null);
         } else if (ev.type === "error") setError(ev.message);
       }
-    } catch (e: any) {
-      setError(e?.message ?? "Brief generation failed");
+    } catch (e: unknown) {
+      setError(errorMessage(e, "Brief generation failed"));
     } finally {
       setRunning(false);
       setStage(null);
