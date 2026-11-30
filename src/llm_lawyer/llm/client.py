@@ -7,28 +7,25 @@ provider — each with its own base_url and api_key — handles everything.
 :func:`chat_completion` iterates :attr:`Settings.llm_providers` in order and
 falls back on any SDK-level failure or an empty response. Callers pass
 ``task="structured"`` for JSON outputs (low temperature) or ``"narrative"``
-for memos/chat (higher temperature); ``json_mode=True`` asks the compatible
-providers for strict JSON via ``response_format``.
+for memos/chat (higher temperature); ``json_mode=True`` asks the provider for
+strict JSON via ``response_format``.
+
+Each provider gets a bounded timeout and retry budget
+(:attr:`Settings.llm_timeout_seconds` / :attr:`Settings.llm_max_retries`) so
+a hung provider hands over to the next one in seconds, not minutes.
 """
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
-from openai import (
-    APIConnectionError,
-    APIError,
-    APIStatusError,
-    APITimeoutError,
-    AsyncOpenAI,
-    AuthenticationError,
-    BadRequestError,
-    InternalServerError,
-    RateLimitError,
-)
+from openai import APIError, AsyncOpenAI
 
 from llm_lawyer.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+Task = Literal["structured", "narrative"]
 
 
 @dataclass
@@ -41,8 +38,6 @@ class ChatResult:
     completion_tokens: int
 
 
-# All three providers speak the OpenAI Chat Completions protocol.
-# Gemini + Groq expose OpenAI-compatible endpoints, so one SDK handles all three.
 PROVIDER_BASE_URLS: dict[str, str | None] = {
     "openai": None,  # default api.openai.com
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -70,111 +65,104 @@ def _provider_model(provider: str) -> str:
 
 @lru_cache
 def _client_for(provider: str) -> AsyncOpenAI:
-    base_url = PROVIDER_BASE_URLS[provider]
-    return AsyncOpenAI(api_key=_provider_key(provider), base_url=base_url)
+    s = get_settings()
+    return AsyncOpenAI(
+        api_key=_provider_key(provider),
+        base_url=PROVIDER_BASE_URLS[provider],
+        timeout=s.llm_timeout_seconds,
+        max_retries=s.llm_max_retries,
+    )
 
 
-FALLBACK_EXCEPTIONS = (
-    RateLimitError,
-    AuthenticationError,
-    APIConnectionError,
-    APITimeoutError,
-    BadRequestError,
-    InternalServerError,
-    APIStatusError,
-    APIError,
-)
+def configured_providers() -> list[str]:
+    """Providers from settings, in priority order, that have an API key."""
+    s = get_settings()
+    return [p for p in s.llm_providers if p in PROVIDER_BASE_URLS and _provider_key(p)]
+
+
+def _request_kwargs(
+    provider: str, messages: list[dict], temperature: float, json_mode: bool
+) -> dict:
+    s = get_settings()
+    kwargs: dict = {
+        "model": _provider_model(provider),
+        "messages": messages,
+        "temperature": temperature,
+    }
+    # OpenAI's current API takes ``max_completion_tokens``; Gemini's compat
+    # endpoint and Groq only accept ``max_tokens``. Sending the wrong one is a
+    # BadRequestError on every fallback provider — the bug that once made this
+    # whole chain decorative. Covered by tests/test_llm_client.py.
+    if provider == "openai":
+        kwargs["max_completion_tokens"] = s.llm_max_output_tokens
+    else:
+        kwargs["max_tokens"] = s.llm_max_output_tokens
+    if json_mode and provider in ("openai", "gemini"):
+        # Groq's JSON mode is model-dependent; prompts already demand JSON and
+        # every caller parses defensively via ``extract_json``.
+        kwargs["response_format"] = {"type": "json_object"}
+    return kwargs
 
 
 async def chat_completion(
     messages: list[dict],
     *,
-    task: str = "narrative",
+    task: Task = "narrative",
     json_mode: bool = False,
 ) -> ChatResult:
-    """Try providers in priority order, falling back on any SDK-level failure.
+    """Try providers in priority order, falling back on failure.
 
-    Args:
-        task: "structured" (low temp, for JSON outputs like redaction, SW) or
-            "narrative" (higher temp, for memo/chat).
-        json_mode: when True, asks the provider for strict JSON output
-            (OpenAI + Gemini compat support `response_format={"type": "json_object"}`;
-            Groq ignores it gracefully).
+    A provider is skipped on any SDK error (rate limit, auth, timeout, 4xx/5xx)
+    or on a 200 whose content is empty. Trade-off: falling through on a 400
+    means a malformed request is retried against every provider and surfaces
+    as the *last* provider's error — uptime is preferred over diagnostic
+    precision here, and each failure is logged with its provider.
+
+    Raises the last provider's exception if every provider fails.
     """
-    s = get_settings()
-    providers = [
-        p for p in s.llm_providers
-        if p in PROVIDER_BASE_URLS and _provider_key(p)
-    ]
+    providers = configured_providers()
     if not providers:
         raise RuntimeError(
             "No LLM provider configured — set OPENAI_API_KEY, GEMINI_API_KEY, or GROQ_API_KEY"
         )
 
+    s = get_settings()
     temperature = s.llm_temp_structured if task == "structured" else s.llm_temp_narrative
 
     last_err: Exception | None = None
     for provider in providers:
-        kwargs: dict = {
-            "model": _provider_model(provider),
-            "messages": messages,
-            "temperature": temperature,
-        }
-        # OpenAI's newer chat completions API uses max_completion_tokens;
-        # Gemini's OpenAI-compat endpoint and Groq only accept max_tokens.
-        # Passing the wrong one raises BadRequestError on the fallback
-        # providers — use per-provider kwarg selection.
-        if provider == "openai":
-            kwargs["max_completion_tokens"] = s.llm_max_output_tokens
-        else:
-            kwargs["max_tokens"] = s.llm_max_output_tokens
-        if json_mode and provider in ("openai", "gemini"):
-            kwargs["response_format"] = {"type": "json_object"}
+        kwargs = _request_kwargs(provider, messages, temperature, json_mode)
         try:
             resp = await _client_for(provider).chat.completions.create(**kwargs)
-        except FALLBACK_EXCEPTIONS as e:
+        except APIError as e:
             logger.warning(
                 "LLM provider %s failed (%s: %s); trying next",
-                provider,
-                type(e).__name__,
-                str(e)[:200],
+                provider, type(e).__name__, str(e)[:200],
             )
             last_err = e
             continue
-        except Exception as e:
-            # Catch-all so we never 500 the request if a new SDK error type
-            # appears — log loudly but still try the next provider.
+        except Exception as e:  # noqa: BLE001 — unknown SDK errors must not skip the fallback
             logger.warning(
                 "LLM provider %s raised unexpected %s (%s); trying next",
-                provider,
-                type(e).__name__,
-                str(e)[:200],
+                provider, type(e).__name__, str(e)[:200],
             )
             last_err = e
             continue
 
-        if not resp.choices:
-            logger.warning("LLM provider %s returned no choices; trying next", provider)
-            last_err = RuntimeError(f"{provider}: empty choices")
-            continue
-
-        choice = resp.choices[0]
-        text = (choice.message.content or "").strip()
+        text = (resp.choices[0].message.content or "").strip() if resp.choices else ""
         if not text:
             logger.warning("LLM provider %s returned empty content; trying next", provider)
-            last_err = RuntimeError(f"{provider}: empty content")
+            last_err = RuntimeError(f"{provider}: empty response")
             continue
 
         usage = resp.usage
-        cached = 0
-        if usage and getattr(usage, "prompt_tokens_details", None) is not None:
-            cached = getattr(usage.prompt_tokens_details, "cached_tokens", 0) or 0
+        details = getattr(usage, "prompt_tokens_details", None) if usage else None
         return ChatResult(
             text=text,
             provider=provider,
             model=resp.model,
             prompt_tokens=usage.prompt_tokens if usage else 0,
-            cached_prompt_tokens=cached,
+            cached_prompt_tokens=(getattr(details, "cached_tokens", 0) or 0) if details else 0,
             completion_tokens=usage.completion_tokens if usage else 0,
         )
 
