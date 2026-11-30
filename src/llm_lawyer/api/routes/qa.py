@@ -12,20 +12,21 @@ surfaces the newest run_id.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import math
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from llm_lawyer import audit
-from llm_lawyer.db.models import Case, Redaction, RedactionChallenge
-from llm_lawyer.db.session import SessionDep, SessionLocal
+from llm_lawyer.db.models import Case, Document, Redaction, RedactionChallenge
+from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
 from llm_lawyer.llm.structured import extract_json
@@ -53,8 +54,14 @@ class ChallengeOut(BaseModel):
 
 
 class ReviewIn(BaseModel):
-    lawyer_status: str  # prepared | needs_work | will_revise | pending
+    lawyer_status: Literal["pending", "prepared", "needs_work", "will_revise"]
     lawyer_notes: str | None = None
+
+
+# Spans this similar (cosine) but carrying different labels are flagged as a
+# priority inconsistency — "you redacted this as PII but that as PRIV, why?"
+INCONSISTENCY_THRESHOLD = 0.88
+LOW_CONFIDENCE = 0.6
 
 
 def _confidence_band(c: float | None) -> str:
@@ -83,9 +90,47 @@ def _difficulty_note(difficulty: str) -> str:
     return "Standard — challenge this as any competent judge would."
 
 
+def _redaction_view(r: Redaction) -> dict:
+    """Lightweight redaction summary embedded in each challenge for the UI card."""
+    return {
+        "id": str(r.id),
+        "label": r.label,
+        "confidence": r.confidence,
+        "confidence_band": _confidence_band(r.confidence),
+        "text_span": r.text_span,
+        "page": r.page,
+        "document_id": str(r.document_id),
+    }
+
+
+def _clean(s: object) -> str | None:
+    """Strip the markdown backslash-escapes models sometimes emit."""
+    if s is None:
+        return None
+    return str(s).replace("\\*", "*").replace("\\_", "_").strip() or None
+
+
+def _challenge_out(c: RedactionChallenge, r: Redaction | None) -> ChallengeOut:
+    return ChallengeOut(
+        id=c.id,
+        case_id=c.case_id,
+        redaction_id=c.redaction_id,
+        run_id=c.run_id,
+        challenge_question=c.challenge_question,
+        suggested_answer=c.suggested_answer,
+        legal_basis=c.legal_basis,
+        risk_flag=c.risk_flag,
+        difficulty=c.difficulty,
+        inconsistency_peer_id=c.inconsistency_peer_id,
+        lawyer_status=c.lawyer_status,
+        lawyer_notes=c.lawyer_notes,
+        redaction=_redaction_view(r) if r else None,
+    )
+
+
 def _format_redaction_block(r: Redaction, confidence_band: str, peer: Redaction | None) -> str:
     lines = [
-        f"<redaction>",
+        "<redaction>",
         f"redaction_id: {r.id}",
         f"category_label: {r.label}",
         f"confidence: {confidence_band}" + (f" ({r.confidence:.2f})" if r.confidence is not None else ""),
@@ -104,9 +149,8 @@ def _format_redaction_block(r: Redaction, confidence_band: str, peer: Redaction 
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
-    # Quick pure-Python cosine; list length is small.
-    import math
-    dot = sum(x * y for x, y in zip(a, b))
+    # Pure-Python cosine: the accepted-redaction set is small.
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
     na = math.sqrt(sum(x * x for x in a)) or 1.0
     nb = math.sqrt(sum(y * y for y in b)) or 1.0
     return dot / (na * nb)
@@ -122,8 +166,9 @@ async def _detect_inconsistencies(
         return {}
     spans = [r.text_span[:500] for r in accepted]
     try:
-        vectors = await embed_documents(spans)
-    except Exception as e:
+        # One call → one embedding model, so the pairwise cosines are comparable.
+        vectors = (await embed_documents(spans)).vectors
+    except Exception as e:  # noqa: BLE001 — the scan is advisory; challenges still generate
         logger.warning("inconsistency embedding failed: %s", e)
         return {}
     out: dict[uuid.UUID, uuid.UUID] = {}
@@ -133,7 +178,7 @@ async def _detect_inconsistencies(
                 continue
             sim = _cosine(vectors[i], vectors[j])
             # High similarity but different labels = priority inconsistency
-            if sim >= 0.88 and ri.label != rj.label:
+            if sim >= INCONSISTENCY_THRESHOLD and ri.label != rj.label:
                 out.setdefault(ri.id, rj.id)
                 out.setdefault(rj.id, ri.id)
     return out
@@ -152,7 +197,7 @@ async def run_qa(case_id: uuid.UUID):
     """
 
     async def gen():
-        async with SessionLocal() as session:
+        async with new_session() as session:
             case = await session.get(Case, case_id)
             if case is None:
                 yield json.dumps({"type": "error", "message": "Case not found"}) + "\n"
@@ -160,7 +205,6 @@ async def run_qa(case_id: uuid.UUID):
 
             # Only challenge our-side redactions; opposing-counsel docs have
             # their own pipeline and must never be Q&A'd as ours.
-            from llm_lawyer.db.models import Document
             stmt = (
                 select(Redaction)
                 .join(Document, Document.id == Redaction.document_id)
@@ -188,7 +232,7 @@ async def run_qa(case_id: uuid.UUID):
             peer_lookup = {r.id: r for r in accepted}
             yield json.dumps({
                 "type": "inconsistency_scan",
-                "pairs": sum(1 for _ in peers) // 2,
+                "pairs": len(peers) // 2,
             }) + "\n"
 
             # Generate into a fresh run_id WITHOUT deleting the prior run.
@@ -205,7 +249,7 @@ async def run_qa(case_id: uuid.UUID):
             def _prio(r: Redaction) -> tuple[int, float]:
                 if r.id in peers:
                     return (0, r.confidence or 0.0)
-                if (r.confidence or 1.0) < 0.6:
+                if (r.confidence or 1.0) < LOW_CONFIDENCE:
                     return (1, r.confidence or 0.0)
                 return (2, r.confidence or 0.0)
 
@@ -216,7 +260,7 @@ async def run_qa(case_id: uuid.UUID):
                 peer = peer_lookup.get(peers.get(r.id)) if r.id in peers else None
                 if r.id in peers:
                     difficulty = "priority_inconsistency"
-                elif (r.confidence or 1.0) < 0.6:
+                elif (r.confidence or 1.0) < LOW_CONFIDENCE:
                     difficulty = "hard_low_confidence"
                 else:
                     difficulty = "standard"
@@ -247,12 +291,6 @@ async def run_qa(case_id: uuid.UUID):
                 data = extract_json(result.text)
                 if not isinstance(data, dict):
                     continue
-                # Strip backslash-escapes the LLM sometimes emits
-                def _clean(s: str | None) -> str | None:
-                    if s is None:
-                        return None
-                    return str(s).replace("\\*", "*").replace("\\_", "_").strip() or None
-
                 question = _clean(data.get("challenge_question"))
                 if not question:
                     continue
@@ -269,41 +307,19 @@ async def run_qa(case_id: uuid.UUID):
                     inconsistency_peer_id=peers.get(r.id),
                 )
                 session.add(challenge)
-                await session.flush()
                 await session.commit()
                 created += 1
 
                 yield json.dumps({
                     "type": "challenge",
-                    "challenge": {
-                        "id": str(challenge.id),
-                        "redaction_id": str(r.id),
-                        "run_id": str(run_id),
-                        "challenge_question": challenge.challenge_question,
-                        "suggested_answer": challenge.suggested_answer,
-                        "legal_basis": challenge.legal_basis,
-                        "risk_flag": challenge.risk_flag,
-                        "difficulty": difficulty,
-                        "inconsistency_peer_id": str(peers[r.id]) if r.id in peers else None,
-                        "lawyer_status": "pending",
-                        "redaction": {
-                            "id": str(r.id),
-                            "label": r.label,
-                            "confidence": r.confidence,
-                            "confidence_band": _confidence_band(r.confidence),
-                            "text_span": r.text_span,
-                            "page": r.page,
-                            "document_id": str(r.document_id),
-                        },
-                    },
+                    "challenge": _challenge_out(challenge, r).model_dump(mode="json"),
                 }) + "\n"
 
             # Prune older runs only after the new run produced at least one
             # challenge — preserves prior lawyer decisions on LLM outage.
             if created > 0:
-                from sqlalchemy import delete as _delete
                 await session.execute(
-                    _delete(RedactionChallenge).where(
+                    delete(RedactionChallenge).where(
                         RedactionChallenge.case_id == case_id,
                         RedactionChallenge.run_id != run_id,
                     )
@@ -316,7 +332,11 @@ async def run_qa(case_id: uuid.UUID):
                 case_id=case_id,
                 actor="ai",
                 summary=f"Generated {created} challenges across {len(accepted)} accepted redactions",
-                metadata={"run_id": str(run_id), "challenges": created, "inconsistencies": sum(1 for _ in peers) // 2},
+                metadata={
+                    "run_id": str(run_id),
+                    "challenges": created,
+                    "inconsistencies": len(peers) // 2,
+                },
             )
             await session.commit()
 
@@ -359,35 +379,7 @@ async def list_challenges(case_id: uuid.UUID, session: SessionDep) -> list[Chall
             await session.execute(select(Redaction).where(Redaction.id.in_(red_ids)))
         ).scalars().all()
     }
-    out: list[ChallengeOut] = []
-    for c in rows:
-        r = reds.get(c.redaction_id)
-        out.append(
-            ChallengeOut(
-                id=c.id,
-                case_id=c.case_id,
-                redaction_id=c.redaction_id,
-                run_id=c.run_id,
-                challenge_question=c.challenge_question,
-                suggested_answer=c.suggested_answer,
-                legal_basis=c.legal_basis,
-                risk_flag=c.risk_flag,
-                difficulty=c.difficulty,
-                inconsistency_peer_id=c.inconsistency_peer_id,
-                lawyer_status=c.lawyer_status,
-                lawyer_notes=c.lawyer_notes,
-                redaction={
-                    "id": str(r.id),
-                    "label": r.label,
-                    "confidence": r.confidence,
-                    "confidence_band": _confidence_band(r.confidence),
-                    "text_span": r.text_span,
-                    "page": r.page,
-                    "document_id": str(r.document_id),
-                } if r else None,
-            )
-        )
-    return out
+    return [_challenge_out(c, reds.get(c.redaction_id)) for c in rows]
 
 
 @router.patch("/redaction_challenges/{challenge_id}", response_model=ChallengeOut)
@@ -399,12 +391,11 @@ async def review_challenge(
     c = await session.get(RedactionChallenge, challenge_id)
     if c is None:
         raise HTTPException(404, "Challenge not found")
-    if body.lawyer_status not in {"pending", "prepared", "needs_work", "will_revise"}:
-        raise HTTPException(400, f"Invalid status: {body.lawyer_status}")
+    previous_status = c.lawyer_status
     c.lawyer_status = body.lawyer_status
     if body.lawyer_notes is not None:
         c.lawyer_notes = body.lawyer_notes
-    c.reviewed_at = datetime.now(timezone.utc)
+    c.reviewed_at = datetime.now(UTC)
     await audit.log_event(
         session,
         action=f"qa_{body.lawyer_status}",
@@ -413,30 +404,8 @@ async def review_challenge(
         target_type="redaction_challenge",
         target_id=str(c.id),
         summary=f"{c.lawyer_status}: {c.challenge_question[:80]}",
+        metadata={"previous_status": previous_status, "notes": c.lawyer_notes},
+        required=True,  # preparedness is a decision of record — fail closed
     )
     await session.commit()
-
-    r = await session.get(Redaction, c.redaction_id)
-    return ChallengeOut(
-        id=c.id,
-        case_id=c.case_id,
-        redaction_id=c.redaction_id,
-        run_id=c.run_id,
-        challenge_question=c.challenge_question,
-        suggested_answer=c.suggested_answer,
-        legal_basis=c.legal_basis,
-        risk_flag=c.risk_flag,
-        difficulty=c.difficulty,
-        inconsistency_peer_id=c.inconsistency_peer_id,
-        lawyer_status=c.lawyer_status,
-        lawyer_notes=c.lawyer_notes,
-        redaction={
-            "id": str(r.id),
-            "label": r.label,
-            "confidence": r.confidence,
-            "confidence_band": _confidence_band(r.confidence),
-            "text_span": r.text_span,
-            "page": r.page,
-            "document_id": str(r.document_id),
-        } if r else None,
-    )
+    return _challenge_out(c, await session.get(Redaction, c.redaction_id))
