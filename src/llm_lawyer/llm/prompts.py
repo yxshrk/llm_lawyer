@@ -85,10 +85,11 @@ working within a case workspace.
 {custom_rules}
 
 Rules:
-- Answer strictly from the provided document excerpts. If the excerpts do not
-  contain the answer, say so plainly.
+- Each question arrives with its own <document_excerpts> block. Answer
+  strictly from the excerpts in the CURRENT message. If they do not contain
+  the answer, say so plainly.
 - Cite sources inline using [#N] markers that map to the numbered excerpts
-  you are given. Never invent citation numbers.
+  in the current message. Never invent citation numbers.
 - Be concise and precise. Prefer quoting exact contract language for
   obligations, definitions, dates, dollar amounts, and governing law.
 - When asked to identify risks, redactable PII, or potential infringement,
@@ -268,8 +269,10 @@ Return ONLY a JSON object with this shape:
 CHUNK_SUMMARISER_SYSTEM = """You write terse, factual one-sentence summaries."""
 
 
-CHUNK_SUMMARISER_USER = """Summarise each excerpt in ONE sentence. Return a JSON
-array of strings in the same order.
+CHUNK_SUMMARISER_USER = """Summarise each excerpt below in ONE sentence.
+
+Return ONLY a JSON object mapping each excerpt's number (the value in square
+brackets) to its summary, e.g. {{"3": "…", "4": "…"}}. Include every number.
 
 {excerpts}"""
 
@@ -605,17 +608,37 @@ async def load_memory_context(
 
 
 def build_context_block(excerpts: list[dict]) -> str:
-    """Format retrieved chunks as a numbered, stable prefix so the LLM's
-    automatic prompt cache can reuse it across follow-ups on the same doc.
-    Each excerpt dict: {n, page, text}.
-    """
+    """Format retrieved chunks as numbered ``[#N]`` excerpts for citation.
+    Each excerpt dict: ``{n, page, text}`` (``page`` 0-indexed)."""
     lines = ["<document_excerpts>"]
     for ex in excerpts:
-        page = f" page={ex['page']}" if ex.get("page") is not None else ""
+        page = f" page={ex['page'] + 1}" if ex.get("page") is not None else ""
         lines.append(f"[#{ex['n']}]{page}\n{ex['text']}\n")
     lines.append("</document_excerpts>")
     return "\n".join(lines)
 
 
-# Backwards-compat alias — older code imported SYSTEM_PROMPT.
-SYSTEM_PROMPT = CHAT_SYSTEM
+def build_chat_messages(
+    system_prompt: str,
+    history: list[dict[str, str]],
+    context_block: str,
+    question: str,
+) -> list[dict[str, str]]:
+    """Order a grounded-chat request for prompt caching.
+
+    Providers cache on an exact *prefix* match, so everything that is stable
+    across turns goes first and the per-turn material goes last::
+
+        system (instructions + Case Context Memo)   stable for the case
+        history (prior user/assistant turns)        append-only → grows the cached prefix
+        user: excerpts retrieved for THIS question + the question
+
+    Retrieved excerpts change with every question; putting them ahead of the
+    history (as an earlier version did) broke the prefix at message two and
+    made every turn a cache miss beyond the system prompt.
+    """
+    return [
+        {"role": "system", "content": system_prompt},
+        *history,
+        {"role": "user", "content": f"{context_block}\n\nQuestion: {question}"},
+    ]
