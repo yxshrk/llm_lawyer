@@ -50,12 +50,15 @@ def _count_tokens(text: str) -> int:
     return len(_encoder().encode(text))
 
 
+# Sentence boundary as a lookbehind, so the terminator stays with its sentence.
+_SENTENCE_BOUNDARY = r"(?<=[.!?])\s+"
+
 # Recursive separators: coarse → fine. Each block is split at the first
 # separator that produces pieces ≤ target.
 _SEPARATORS = [
     "\n\n",     # paragraphs
     "\n",       # line breaks
-    r"(?<=[.!?])\s+",  # sentence boundaries (lookbehind — keeps terminator)
+    _SENTENCE_BOUNDARY,
     "; ",       # clauses
     ", ",       # softer clauses
     " ",        # words
@@ -121,10 +124,10 @@ def chunk_blocks(
 ) -> list[Chunk]:
     """Pack parsed blocks into chunks using sentence-aware recursive splitting.
 
-    Each block is first split into sentence-level pieces (if bigger than
-    target), then pieces are greedily packed into chunks up to target_tokens.
-    Overlap is carried between chunks by re-emitting trailing sentences that
-    cover ~overlap_tokens.
+    Each block is first split into pieces no larger than ``target_tokens``
+    (coarsest separator first), then pieces are greedily packed into chunks
+    of at most ``target_tokens``. Up to ``overlap_tokens`` of trailing
+    sentences are repeated at the start of the next chunk.
 
     ``target_tokens``/``overlap_tokens`` default to ``chunk_size_tokens`` and
     ``chunk_overlap_tokens`` from settings (500/80). They used to be hardcoded
@@ -151,19 +154,11 @@ def chunk_blocks(
             )
 
     chunks: list[Chunk] = []
-    ordinal = 0
     cur: list[_Piece] = []
     cur_tokens = 0
+    fresh = 0  # pieces in ``cur`` that weren't carried over as overlap
 
-    def _flush():
-        nonlocal ordinal, cur, cur_tokens
-        if not cur:
-            return
-        text = "\n".join(p.text for p in cur).strip()
-        if not text:
-            cur = []
-            cur_tokens = 0
-            return
+    def _emit() -> None:
         first_page = cur[0].page
         bbox: list[float] | None = None
         for p in cur:
@@ -171,55 +166,59 @@ def chunk_blocks(
                 bbox = _union_bbox(bbox, p.bbox)
         chunks.append(
             Chunk(
-                ordinal=ordinal,
+                ordinal=len(chunks),
                 page=first_page,
-                text=text,
+                text="\n".join(p.text for p in cur),
                 bbox=bbox,
                 token_count=cur_tokens,
             )
         )
-        ordinal += 1
-        # Carry a tail of trailing pieces whose tokens sum to ~overlap_tokens.
-        if overlap_tokens > 0:
-            tail: list[_Piece] = []
-            tail_tok = 0
-            for p in reversed(cur):
-                if tail_tok + p.tokens > overlap_tokens and tail:
-                    break
-                tail.insert(0, p)
-                tail_tok += p.tokens
-                if tail_tok >= overlap_tokens:
-                    break
-            cur = list(tail)  # carry tail as next chunk's overlap prefix
-            cur_tokens = sum(p.tokens for p in cur)
-        else:
-            cur = []
-            cur_tokens = 0
 
     for piece in pieces:
-        # A single piece that exceeds target is already split to ≤target by
-        # _recursive_split, so adding one piece never alone exceeds target.
-        if cur_tokens + piece.tokens > target_tokens and cur_tokens > 0:
-            _flush()
+        if fresh and cur_tokens + piece.tokens > target_tokens:
+            _emit()
+            cur = _overlap_tail(cur, overlap_tokens)
+            cur_tokens = sum(p.tokens for p in cur)
+            fresh = 0
+        # Overlap is best-effort: re-trim it to whatever room the next piece
+        # leaves rather than let a chunk exceed the target.
+        if cur and cur_tokens + piece.tokens > target_tokens:
+            cur = _overlap_tail(cur, target_tokens - piece.tokens)
+            cur_tokens = sum(p.tokens for p in cur)
         cur.append(piece)
         cur_tokens += piece.tokens
+        fresh += 1
 
-    # Final flush without carrying overlap (last chunk stands alone).
-    if cur:
-        text = "\n".join(p.text for p in cur).strip()
-        if text:
-            first_page = cur[0].page
-            bbox: list[float] | None = None
-            for p in cur:
-                if p.page == first_page and p.bbox is not None:
-                    bbox = _union_bbox(bbox, p.bbox)
-            chunks.append(
-                Chunk(
-                    ordinal=ordinal,
-                    page=first_page,
-                    text=text,
-                    bbox=bbox,
-                    token_count=cur_tokens,
-                )
-            )
+    if fresh:
+        _emit()
     return chunks
+
+
+def _overlap_tail(pieces: list[_Piece], overlap_tokens: int) -> list[_Piece]:
+    """Trailing text of ``pieces`` worth at most ``overlap_tokens``, cut on
+    sentence boundaries so the next chunk starts cleanly. A trailing piece
+    larger than the budget contributes its last sentences, never the whole
+    piece — otherwise a paragraph-sized "overlap" duplicates most of the
+    previous chunk."""
+    if overlap_tokens <= 0:
+        return []
+    tail: list[_Piece] = []
+    budget = overlap_tokens
+    for p in reversed(pieces):
+        if p.tokens <= budget:
+            tail.insert(0, p)
+            budget -= p.tokens
+            continue
+        kept: list[str] = []
+        for sentence in reversed(_split(p.text, _SENTENCE_BOUNDARY)):
+            sentence = sentence.strip()
+            t = _count_tokens(sentence)
+            if not sentence or t > budget:
+                break
+            kept.insert(0, sentence)
+            budget -= t
+        if kept:
+            text = " ".join(kept)
+            tail.insert(0, _Piece(text=text, page=p.page, bbox=p.bbox, tokens=_count_tokens(text)))
+        break
+    return tail
