@@ -49,10 +49,20 @@ class Settings(BaseSettings):
     # Temperature per task; structured JSON tasks want low, narrative tasks higher.
     llm_temp_structured: float = 0.1
     llm_temp_narrative: float = 0.4
+    # Per-provider request budget. The OpenAI SDK defaults (600s timeout, 2
+    # internal retries) would let one hung provider stall a request for
+    # many minutes before the fallback chain ever moves on.
+    llm_timeout_seconds: float = 60.0
+    llm_max_retries: int = 1
+    # Bounded fan-out for the map step of map-reduce summarisation.
+    llm_max_concurrency: int = 4
 
     voyage_api_key: str = Field(default="")
     voyage_model: str = Field(default="voyage-law-2")
     voyage_rerank_model: str = Field(default="rerank-2.5")
+    # Fallback embedder, requested at ``embedding_dim`` so it fits the same
+    # pgvector column. Its vectors are tagged and never compared with Voyage's.
+    openai_embedding_model: str = Field(default="text-embedding-3-small")
     embedding_dim: int = 1024
 
     # Web search for opposing counsel case research
@@ -63,8 +73,11 @@ class Settings(BaseSettings):
     relevancy_low_threshold: float = 0.30
 
     # RAG
+    # These are the live chunker defaults — ``chunk_blocks()`` resolves its
+    # target/overlap from here when the caller doesn't pass them explicitly.
+    # Overlap is 80, not 50: 50 was a stale value from when nothing read these.
     chunk_size_tokens: int = 500
-    chunk_overlap_tokens: int = 50
+    chunk_overlap_tokens: int = 80
     retrieval_top_k: int = 8
 
     # CORS

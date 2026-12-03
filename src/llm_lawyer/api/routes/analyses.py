@@ -1,28 +1,38 @@
-"""Memo + strengths/weaknesses generation.
+"""Memo + strengths/weaknesses generation, as map-reduce.
 
-Token-efficient map-reduce:
-  - For each chunk, request a one-sentence summary (cheap).
-  - Synthesise the per-chunk summaries into the final artifact in one call.
-  - Case memory is injected in the synthesis step only (chunks don't need it).
+  * **Map** — :func:`llm_lawyer.pipelines.summarise.summarise_chunks` produces
+    a one-sentence summary per chunk, in token-bounded batches run
+    concurrently.
+  * **Reduce** — one synthesis call over the ordered summaries, with the Case
+    Context Memo in the system prompt. Case memory goes only into the reduce
+    step; the per-chunk summaries don't need it.
 """
+from __future__ import annotations
+
 import json
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer.db.models import Chunk, Document, DocumentAnalysis, Memo
-from llm_lawyer.db.session import SessionDep, SessionLocal
+from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
 from llm_lawyer.llm.structured import extract_json
+from llm_lawyer.pipelines.summarise import summarise_chunks
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["analyses"])
+
+_LLM_UNAVAILABLE = "Something went wrong — please try again. Your documents are safe."
 
 
 class MemoOut(BaseModel):
@@ -37,45 +47,64 @@ class SWOut(BaseModel):
     model: str | None
 
 
-async def _chunk_summaries(chunks: list[Chunk]) -> list[str]:
-    """One LLM call that returns a short summary per chunk. Much cheaper than
-    N calls. Uses the centralised CHUNK_SUMMARISER prompt.
-    """
-    if not chunks:
-        return []
-    excerpts = "\n\n".join(f"[#{c.ordinal}] {c.text}" for c in chunks)
-    result = await llm_client.chat_completion(
-        [
-            {"role": "system", "content": PROMPTS.CHUNK_SUMMARISER_SYSTEM},
-            {
-                "role": "user",
-                "content": PROMPTS.render(
-                    PROMPTS.CHUNK_SUMMARISER_USER, {"excerpts": excerpts}
-                ),
-            },
-        ]
+async def _load(session: AsyncSession, document_id: uuid.UUID) -> tuple[Document, list[Chunk]]:
+    doc = await session.get(Document, document_id)
+    if doc is None:
+        raise HTTPException(404, "Document not found")
+    chunks = list(
+        (
+            await session.execute(
+                select(Chunk).where(Chunk.document_id == document_id).order_by(Chunk.ordinal)
+            )
+        ).scalars()
     )
-    data = extract_json(result.text)
-    if isinstance(data, list):
-        return [str(s) for s in data]
-    return [line for line in result.text.splitlines() if line.strip()][: len(chunks)]
+    if not chunks:
+        raise HTTPException(422, "Document has no chunks")
+    return doc, chunks
 
 
-def _bulleted(chunks: list[Chunk], summaries: list[str]) -> str:
-    lines: list[str] = []
-    for c, s in zip(chunks, summaries):
+def _bulleted(chunks: list[Chunk], summaries: dict[int, str]) -> str:
+    lines = []
+    for c in chunks:
         page = f" p{c.page + 1}" if c.page is not None else ""
-        lines.append(f"[#{c.ordinal}]{page}: {s}")
+        lines.append(f"[#{c.ordinal}]{page}: {summaries[c.ordinal]}")
     return "\n".join(lines)
 
 
-def _normalize_sw(raw) -> dict:
-    """Coerce anything the LLM returns into the frontend's expected shape:
+async def _reduce(
+    session: AsyncSession,
+    doc: Document,
+    chunks: list[Chunk],
+    summaries: dict[int, str],
+    system_template: str,
+    *,
+    task: llm_client.Task,
+    json_mode: bool = False,
+) -> llm_client.ChatResult:
+    memory_ctx = await PROMPTS.load_memory_context(session, doc.case_id)
+    return await llm_client.chat_completion(
+        [
+            {"role": "system", "content": PROMPTS.render(system_template, memory_ctx)},
+            {
+                "role": "user",
+                "content": (
+                    f"Document title: {doc.title}\n\n"
+                    f"Per-chunk summaries:\n{_bulleted(chunks, summaries)}"
+                ),
+            },
+        ],
+        task=task,
+        json_mode=json_mode,
+    )
+
+
+def _normalize_sw(raw: Any) -> dict:
+    """Coerce whatever the LLM returns into the frontend's expected shape:
         {strengths: [{point, detail, citations, confidence}], weaknesses: [...]}
-    Missing/malformed items are dropped rather than crashing the UI."""
+    Malformed items are dropped rather than crashing the UI."""
     if not isinstance(raw, dict):
         raw = {}
-    out = {"strengths": [], "weaknesses": []}
+    out: dict[str, list[dict]] = {"strengths": [], "weaknesses": []}
     for key in ("strengths", "weaknesses"):
         items = raw.get(key, [])
         if not isinstance(items, list):
@@ -91,14 +120,10 @@ def _normalize_sw(raw) -> dict:
             citations = item.get("citations", [])
             if not isinstance(citations, list):
                 citations = []
+            citations = [int(c) for c in citations if str(c).strip().isdigit()]
             try:
-                citations = [int(c) for c in citations if isinstance(c, (int, str)) and str(c).strip().isdigit()]
-            except Exception:
-                citations = []
-            confidence = item.get("confidence")
-            try:
-                confidence = float(confidence) if confidence is not None else 0.5
-            except Exception:
+                confidence = float(item.get("confidence", 0.5))
+            except (TypeError, ValueError):
                 confidence = 0.5
             out[key].append(
                 {
@@ -113,208 +138,132 @@ def _normalize_sw(raw) -> dict:
 
 @router.post("/documents/{document_id}/memo", response_model=MemoOut)
 async def generate_memo(document_id: uuid.UUID, session: SessionDep) -> MemoOut:
-    doc = await session.get(Document, document_id)
-    if doc is None:
-        raise HTTPException(404, "Document not found")
-
-    chunks = list(
-        (
-            await session.execute(
-                select(Chunk)
-                .where(Chunk.document_id == document_id)
-                .order_by(Chunk.ordinal.asc())
-            )
-        ).scalars().all()
-    )
-    if not chunks:
-        raise HTTPException(422, "Document has no chunks")
-
-    summaries = await _chunk_summaries(chunks)
-    memory_ctx = await PROMPTS.load_memory_context(session, doc.case_id)
-    system_rendered = PROMPTS.render(PROMPTS.MEMO_SYSTEM, memory_ctx)
-
-    messages: list[dict] = [
-        {"role": "system", "content": system_rendered},
-        {
-            "role": "user",
-            "content": (
-                f"Document title: {doc.title}\n\n"
-                f"Per-chunk summaries:\n{_bulleted(chunks, summaries)}"
-            ),
-        },
-    ]
+    doc, chunks = await _load(session, document_id)
     try:
-        result = await llm_client.chat_completion(messages)
+        summaries = await summarise_chunks(chunks)
+        result = await _reduce(
+            session, doc, chunks, summaries, PROMPTS.MEMO_SYSTEM, task="narrative"
+        )
     except Exception as e:
-        raise HTTPException(
-            503,
-            f"Something went wrong — please try again. Your documents are safe. ({type(e).__name__})",
-        ) from e
+        logger.warning("memo generation failed for %s: %s", document_id, e)
+        raise HTTPException(503, f"{_LLM_UNAVAILABLE} ({type(e).__name__})") from e
 
-    memo = Memo(document_id=document_id, content=result.text, model=result.model)
-    session.add(memo)
+    session.add(Memo(document_id=document_id, content=result.text, model=result.model))
     await session.commit()
     return MemoOut(document_id=document_id, content=result.text, model=result.model)
 
 
 @router.get("/documents/{document_id}/memo", response_model=MemoOut | None)
-async def get_latest_memo(document_id: uuid.UUID, session: SessionDep):
-    rows = (
+async def get_latest_memo(document_id: uuid.UUID, session: SessionDep) -> MemoOut | None:
+    m = (
         await session.execute(
             select(Memo)
             .where(Memo.document_id == document_id)
             .order_by(Memo.created_at.desc())
             .limit(1)
         )
-    ).scalars().all()
-    if not rows:
+    ).scalar_one_or_none()
+    if m is None:
         return None
-    m = rows[0]
     return MemoOut(document_id=m.document_id, content=m.content, model=m.model)
 
 
 @router.post("/documents/{document_id}/strengths_weaknesses", response_model=SWOut)
 async def generate_sw(document_id: uuid.UUID, session: SessionDep) -> SWOut:
-    doc = await session.get(Document, document_id)
-    if doc is None:
-        raise HTTPException(404, "Document not found")
-
-    chunks = list(
-        (
-            await session.execute(
-                select(Chunk)
-                .where(Chunk.document_id == document_id)
-                .order_by(Chunk.ordinal.asc())
-            )
-        ).scalars().all()
-    )
-    if not chunks:
-        raise HTTPException(422, "Document has no chunks")
-
-    summaries = await _chunk_summaries(chunks)
-    memory_ctx = await PROMPTS.load_memory_context(session, doc.case_id)
-    system_rendered = PROMPTS.render(PROMPTS.STRENGTHS_WEAKNESSES_SYSTEM, memory_ctx)
-
-    messages: list[dict] = [
-        {"role": "system", "content": system_rendered},
-        {
-            "role": "user",
-            "content": (
-                f"Document title: {doc.title}\n\nPer-chunk summaries:\n"
-                f"{_bulleted(chunks, summaries)}"
-            ),
-        },
-    ]
+    doc, chunks = await _load(session, document_id)
     try:
-        result = await llm_client.chat_completion(messages)
+        summaries = await summarise_chunks(chunks)
+        result = await _reduce(
+            session,
+            doc,
+            chunks,
+            summaries,
+            PROMPTS.STRENGTHS_WEAKNESSES_SYSTEM,
+            task="structured",
+            json_mode=True,
+        )
     except Exception as e:
-        raise HTTPException(
-            503,
-            f"Something went wrong — please try again. Your documents are safe. ({type(e).__name__})",
-        ) from e
-    data = _normalize_sw(extract_json(result.text))
+        logger.warning("strengths/weaknesses failed for %s: %s", document_id, e)
+        raise HTTPException(503, f"{_LLM_UNAVAILABLE} ({type(e).__name__})") from e
 
-    analysis = DocumentAnalysis(
-        document_id=document_id,
-        kind="strengths_weaknesses",
-        content=data,
-        model=result.model,
+    data = _normalize_sw(extract_json(result.text))
+    session.add(
+        DocumentAnalysis(
+            document_id=document_id,
+            kind="strengths_weaknesses",
+            content=data,
+            model=result.model,
+        )
     )
-    session.add(analysis)
     await session.commit()
     return SWOut(document_id=document_id, content=data, model=result.model)
 
 
 @router.post("/documents/{document_id}/memo/stream")
-async def stream_memo(document_id: uuid.UUID):
+async def stream_memo(document_id: uuid.UUID) -> StreamingResponse:
     """NDJSON stream for memo generation. Events:
       {"type": "started", "chunk_count": int}
       {"type": "stage", "stage": "summarise_chunks" | "synthesise"}
-      {"type": "chunk_summarised", "ordinal": int, "summary": str}
-      {"type": "memo", "content": str, "model": str}
+      {"type": "chunk_summarised", "ordinal": int, "page": int|null, "summary": str}
+      {"type": "memo", "content": str, "model": str, "provider": str}
       {"type": "done"}
       {"type": "error", "message": str}
     """
 
-    async def gen():
-        async with SessionLocal() as session:
-            doc = await session.get(Document, document_id)
-            if doc is None:
-                yield json.dumps({"type": "error", "message": "Document not found"}) + "\n"
-                return
-            chunks = list(
-                (
-                    await session.execute(
-                        select(Chunk)
-                        .where(Chunk.document_id == document_id)
-                        .order_by(Chunk.ordinal.asc())
-                    )
-                ).scalars().all()
-            )
-            if not chunks:
-                yield json.dumps({"type": "error", "message": "No chunks"}) + "\n"
-                return
+    def line(ev: dict) -> str:
+        return json.dumps(ev) + "\n"
 
-            yield json.dumps({"type": "started", "chunk_count": len(chunks)}) + "\n"
-            yield json.dumps({"type": "stage", "stage": "summarise_chunks"}) + "\n"
-
+    async def gen() -> AsyncIterator[str]:
+        async with new_session() as session:
             try:
-                summaries = await _chunk_summaries(chunks)
-            except Exception as e:
-                logger.warning("chunk summarisation failed: %s", e)
-                yield json.dumps({"type": "error", "message": str(e)}) + "\n"
+                doc, chunks = await _load(session, document_id)
+            except HTTPException as e:
+                yield line({"type": "error", "message": e.detail})
                 return
 
-            for c, s in zip(chunks, summaries):
-                yield json.dumps({
+            yield line({"type": "started", "chunk_count": len(chunks)})
+            yield line({"type": "stage", "stage": "summarise_chunks"})
+            try:
+                summaries = await summarise_chunks(chunks)
+            except Exception as e:  # noqa: BLE001 — reported to the client as an event
+                logger.warning("chunk summarisation failed: %s", e)
+                yield line({"type": "error", "message": str(e)})
+                return
+
+            for c in chunks:
+                yield line({
                     "type": "chunk_summarised",
                     "ordinal": c.ordinal,
                     "page": (c.page + 1) if c.page is not None else None,
-                    "summary": s,
-                }) + "\n"
+                    "summary": summaries[c.ordinal],
+                })
 
-            yield json.dumps({"type": "stage", "stage": "synthesise"}) + "\n"
-
-            memory_ctx = await PROMPTS.load_memory_context(session, doc.case_id)
-            system_rendered = PROMPTS.render(PROMPTS.MEMO_SYSTEM, memory_ctx)
-
-            messages: list[dict] = [
-                {"role": "system", "content": system_rendered},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Document title: {doc.title}\n\n"
-                        f"Per-chunk summaries:\n{_bulleted(chunks, summaries)}"
-                    ),
-                },
-            ]
+            yield line({"type": "stage", "stage": "synthesise"})
             try:
-                result = await llm_client.chat_completion(messages)
-            except Exception as e:
+                result = await _reduce(
+                    session, doc, chunks, summaries, PROMPTS.MEMO_SYSTEM, task="narrative"
+                )
+            except Exception as e:  # noqa: BLE001 — reported to the client as an event
                 logger.warning("memo synthesis failed: %s", e)
-                yield json.dumps({"type": "error", "message": str(e)}) + "\n"
+                yield line({"type": "error", "message": str(e)})
                 return
 
-            memo = Memo(document_id=document_id, content=result.text, model=result.model)
-            session.add(memo)
+            session.add(Memo(document_id=document_id, content=result.text, model=result.model))
             await session.commit()
-
-            yield json.dumps({
+            yield line({
                 "type": "memo",
                 "content": result.text,
                 "model": result.model,
                 "provider": result.provider,
-            }) + "\n"
-            yield json.dumps({"type": "done"}) + "\n"
+            })
+            yield line({"type": "done"})
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
 
 
-@router.get(
-    "/documents/{document_id}/strengths_weaknesses", response_model=SWOut | None
-)
-async def get_latest_sw(document_id: uuid.UUID, session: SessionDep):
-    rows = (
+@router.get("/documents/{document_id}/strengths_weaknesses", response_model=SWOut | None)
+async def get_latest_sw(document_id: uuid.UUID, session: SessionDep) -> SWOut | None:
+    a = (
         await session.execute(
             select(DocumentAnalysis)
             .where(
@@ -324,8 +273,7 @@ async def get_latest_sw(document_id: uuid.UUID, session: SessionDep):
             .order_by(DocumentAnalysis.created_at.desc())
             .limit(1)
         )
-    ).scalars().all()
-    if not rows:
+    ).scalar_one_or_none()
+    if a is None:
         return None
-    a = rows[0]
     return SWOut(document_id=a.document_id, content=a.content, model=a.model)

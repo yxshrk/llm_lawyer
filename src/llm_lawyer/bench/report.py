@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from llm_lawyer.bench.scorers import Check
@@ -12,7 +12,7 @@ def write_reports(
     checks: list[Check], summary: dict, out_dir: Path
 ) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
     json_path = out_dir / f"benchmark_{stamp}.json"
     json_path.write_text(

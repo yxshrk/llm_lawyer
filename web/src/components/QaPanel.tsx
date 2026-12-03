@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, type RedactionChallenge } from "../lib/api";
-import { cn } from "../lib/utils";
+import { cn, errorMessage, isAbort } from "../lib/utils";
 import type { ActivityEvent } from "./ActivityConsole";
 
 export function QaPanel({
@@ -71,9 +71,9 @@ export function QaPanel({
           pushEvent({ kind: "error", label: ev.message, badge: "Q&A" });
         }
       }
-    } catch (e: any) {
-      if (e?.name !== "AbortError") {
-        pushEvent({ kind: "error", label: e?.message ?? "Q&A stream failed", badge: "Q&A" });
+    } catch (e: unknown) {
+      if (!isAbort(e)) {
+        pushEvent({ kind: "error", label: errorMessage(e, "Q&A stream failed"), badge: "Q&A" });
       }
     } finally {
       setRunning(false);

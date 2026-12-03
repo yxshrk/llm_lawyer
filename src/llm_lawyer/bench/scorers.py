@@ -57,18 +57,21 @@ def score_relevancy(
             )
             total += 1
             continue
-        # "uncertain" counts as not-a-miss for relevant docs (lawyer reviews),
-        # but a relevant doc predicted "irrelevant" is a hard miss.
-        ok = (
-            pred == exp
-            or (exp == "relevant" and pred == "uncertain")
-        )
+        critical = bool(entry.get("critical_false_positive"))
+        if critical:
+            # e.g. the Wallace vacation email: the one thing it must never be
+            # is "relevant"; uncertain/irrelevant both pass.
+            ok = pred != "relevant"
+        else:
+            # "uncertain" counts as not-a-miss for relevant docs (a lawyer
+            # reviews it), but a relevant doc predicted "irrelevant" is a hard
+            # miss — it silently disappears from review.
+            ok = pred == exp or (exp == "relevant" and pred == "uncertain")
+        # Tally the same verdict the per-entry check reports, so a critical
+        # entry can't pass its own check yet count against aggregate accuracy.
         total += 1
         correct += 1 if ok else 0
-        sev = "critical" if entry.get("critical_false_positive") else "normal"
-        # Critical: the Wallace vacation email must NOT be relevant.
-        if entry.get("critical_false_positive"):
-            ok = pred != "relevant"
+        sev = "critical" if critical else "normal"
         checks.append(
             Check("relevancy", rel, ok, sev,
                   f"expected={exp} predicted={pred}")

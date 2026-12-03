@@ -110,7 +110,7 @@ export interface AuditEvent {
   target_type: string | null;
   target_id: string | null;
   summary: string | null;
-  metadata: Record<string, any>;
+  metadata: Record<string, unknown>;
   created_at: string;
 }
 
@@ -187,10 +187,10 @@ export interface StrengthsWeaknesses {
 
 /** NDJSON reader shared by every streaming endpoint. Yields each JSON event
  * as soon as it hits a newline boundary. */
-async function* ndjsonStream(
+async function* ndjsonStream<E extends { type: string } = StreamEvent>(
   url: string,
   init: RequestInit = {},
-): AsyncGenerator<StreamEvent> {
+): AsyncGenerator<E> {
   const res = await fetch(url, init);
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "");
@@ -209,7 +209,7 @@ async function* ndjsonStream(
       buf = buf.slice(idx + 1);
       if (!line) continue;
       try {
-        yield JSON.parse(line) as StreamEvent;
+        yield JSON.parse(line) as E;
       } catch (err) {
         console.warn("bad ndjson line", line, err);
       }
@@ -217,7 +217,7 @@ async function* ndjsonStream(
   }
   if (buf.trim()) {
     try {
-      yield JSON.parse(buf.trim()) as StreamEvent;
+      yield JSON.parse(buf.trim()) as E;
     } catch {
       /* ignore */
     }
@@ -253,7 +253,7 @@ export interface ConsolidatedAggregate {
     qa_question: string | null;
     qa_risk_flag: string | null;
   }>;
-  strengths_weaknesses: Array<{ document: string; content: any }>;
+  strengths_weaknesses: Array<{ document: string; content: StrengthsWeaknesses["content"] }>;
   opposing_leverage: Array<{
     document: string;
     challenges: OpposingChallenge[];
@@ -270,24 +270,27 @@ export interface ConsolidatedBrief {
 }
 
 export type StreamEvent =
-  | { type: "started"; total_batches?: number; chunk_count?: number; doc_title?: string; stage_plan?: string[]; case_id?: string; case_name?: string; query_preview?: string }
+  | { type: "started"; total?: number; total_batches?: number; chunk_count?: number; doc_title?: string; stage_plan?: string[]; case_id?: string; case_name?: string; query_preview?: string }
   | { type: "aggregate"; aggregate: ConsolidatedAggregate }
   | { type: "brief"; content: string; model?: string; provider?: string }
   | { type: "stage"; stage: string; doc_count?: number }
   | { type: "batch_start"; batch: number; total_batches: number }
-  | { type: "batch_done"; batch: number; created: number; provider?: string; model?: string; error?: string }
+  | { type: "batch_done"; batch: number; created: number; rejected?: number; provider?: string; model?: string; error?: string }
   | { type: "redaction"; redaction: Redaction }
   | { type: "chunk_summarised"; ordinal: number; page?: number | null; summary: string }
   | { type: "memo"; content: string; model?: string; provider?: string }
-  | { type: "challenge"; challenge: OpposingChallenge }
   | { type: "gap"; gap: OpposingGap }
   | WebResult
   | { type: "web_query"; query: string; note?: string }
   | { type: "doc"; document_id: string; title: string; label: string; score: number; reasoning: string }
   | { type: "inconsistency_scan"; pairs: number }
-  | { type: "challenge"; challenge: RedactionChallenge }
   | { type: "done"; total?: number; challenges?: number; gaps?: number; run_id?: string }
   | { type: "error"; message: string };
+
+// Two pipelines emit a "challenge" event with different payloads, so each
+// stream gets its own union and `ev.type === "challenge"` narrows correctly.
+export type QaStreamEvent = StreamEvent | { type: "challenge"; challenge: RedactionChallenge };
+export type OpposingStreamEvent = StreamEvent | { type: "challenge"; challenge: OpposingChallenge };
 
 export interface OpposingChallenge {
   chunk_ordinal: number | null;
@@ -397,7 +400,7 @@ export const api = {
     ),
 
   streamOpposingReview: (docId: UUID, signal?: AbortSignal) =>
-    ndjsonStream(
+    ndjsonStream<OpposingStreamEvent>(
       `${BASE_URL}/documents/${docId}/opposing_review/stream`,
       { method: "POST", signal },
     ),
@@ -420,7 +423,7 @@ export const api = {
 
   // Pipeline 2 — Q&A Challenge Set
   streamQa: (caseId: UUID, signal?: AbortSignal) =>
-    ndjsonStream(`${BASE_URL}/cases/${caseId}/qa/run`, { method: "POST", signal }),
+    ndjsonStream<QaStreamEvent>(`${BASE_URL}/cases/${caseId}/qa/run`, { method: "POST", signal }),
   listQa: (caseId: UUID) => request<RedactionChallenge[]>(`/cases/${caseId}/qa`),
   reviewChallenge: (id: UUID, lawyer_status: string, lawyer_notes?: string) =>
     request<RedactionChallenge>(`/redaction_challenges/${id}`, {
@@ -440,7 +443,10 @@ export const api = {
     `${BASE_URL}/cases/${caseId}/consolidated.pdf`,
 
   // Chat
-  chat: (message: string, opts: { conversation_id?: UUID; document_id?: UUID } = {}) =>
+  chat: (
+    message: string,
+    opts: { conversation_id?: UUID; document_id?: UUID; case_id?: UUID } = {},
+  ) =>
     request<ChatReply>("/chat", {
       method: "POST",
       body: JSON.stringify({ message, ...opts }),

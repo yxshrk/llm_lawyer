@@ -1,33 +1,32 @@
 import { useEffect, useState } from "react";
 import { cn } from "../lib/utils";
 
+// Mirrors the backend's real order (api/routes/documents.py::upload_document).
 const STEPS = [
-  { key: "upload", label: "Uploading file to Supabase Storage" },
-  { key: "parse", label: "Extracting text with PyMuPDF" },
-  { key: "chunk", label: "Chunking (~500 tokens per chunk)" },
+  { key: "parse", label: "Extracting text (PyMuPDF / python-docx)" },
+  { key: "chunk", label: "Chunking (~500 tokens, sentence-aware)" },
+  { key: "context", label: "Contextualising chunks (one LLM call)" },
   { key: "embed", label: "Embedding chunks (Voyage voyage-law-2)" },
-  { key: "persist", label: "Persisting to Postgres + pgvector" },
+  { key: "persist", label: "Storing file + persisting to Postgres / pgvector" },
 ] as const;
 
-/** Fake progressive stepper — we don't have real progress from the backend
- * during a single-shot POST, so we rotate through steps and hold on the last
- * one until the fetch resolves. Good enough for demo storytelling. */
+/** Upload progress indicator. The upload is a single request with no
+ * server-side progress events, so steps advance on a timer and hold on the
+ * last one until the request resolves. */
 export function UploadStepper({ active, fileName }: { active: boolean; fileName?: string }) {
+  // Mounting a fresh body per upload resets its step counter.
+  return active ? <StepperBody fileName={fileName} /> : null;
+}
+
+function StepperBody({ fileName }: { fileName?: string }) {
   const [current, setCurrent] = useState(0);
 
   useEffect(() => {
-    if (!active) {
-      setCurrent(0);
-      return;
-    }
-    setCurrent(0);
     const interval = setInterval(() => {
       setCurrent((c) => Math.min(c + 1, STEPS.length - 1));
     }, 1100);
     return () => clearInterval(interval);
-  }, [active]);
-
-  if (!active) return null;
+  }, []);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">

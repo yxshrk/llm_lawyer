@@ -23,11 +23,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
-    JSON,
     DateTime,
     ForeignKey,
     Integer,
@@ -35,7 +33,7 @@ from sqlalchemy import (
     Text,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from llm_lawyer.config import get_settings
@@ -51,9 +49,9 @@ class Case(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     name: Mapped[str] = mapped_column(String(512), nullable=False)
-    client_name: Mapped[Optional[str]] = mapped_column(String(512))
-    matter_type: Mapped[Optional[str]] = mapped_column(String(128))
-    description: Mapped[Optional[str]] = mapped_column(Text)
+    client_name: Mapped[str | None] = mapped_column(String(512))
+    matter_type: Mapped[str | None] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -93,11 +91,11 @@ class Email(Base):
         nullable=False,
         index=True,
     )
-    from_addr: Mapped[Optional[str]] = mapped_column(String(512))
-    to_addrs: Mapped[Optional[str]] = mapped_column(Text)
-    subject: Mapped[Optional[str]] = mapped_column(String(1024))
-    body: Mapped[Optional[str]] = mapped_column(Text)
-    timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    from_addr: Mapped[str | None] = mapped_column(String(512))
+    to_addrs: Mapped[str | None] = mapped_column(Text)
+    subject: Mapped[str | None] = mapped_column(String(1024))
+    body: Mapped[str | None] = mapped_column(Text)
+    timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     production_type: Mapped[str] = mapped_column(
         String(16), nullable=False, default="own", server_default="own"
     )
@@ -112,39 +110,40 @@ class Document(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    case_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    # CASCADE since migration 0006_case_cascade — keep in step with the DB.
+    case_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("cases.id", ondelete="SET NULL"),
+        ForeignKey("cases.id", ondelete="CASCADE"),
         index=True,
     )
-    email_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    email_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("emails.id", ondelete="SET NULL"),
         index=True,
     )
     title: Mapped[str] = mapped_column(String(512), nullable=False)
-    author: Mapped[Optional[str]] = mapped_column(String(512))
+    author: Mapped[str | None] = mapped_column(String(512))
     source_type: Mapped[str] = mapped_column(String(32), nullable=False)  # pdf|docx|url
     storage_path: Mapped[str] = mapped_column(String(1024), nullable=False)
-    mime: Mapped[Optional[str]] = mapped_column(String(128))
-    page_count: Mapped[Optional[int]] = mapped_column(Integer)
-    sha256: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    mime: Mapped[str | None] = mapped_column(String(128))
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    sha256: Mapped[str | None] = mapped_column(String(64), index=True)
     doc_metadata: Mapped[dict] = mapped_column(
         "metadata", JSONB, nullable=False, default=dict, server_default="{}"
     )
     production_type: Mapped[str] = mapped_column(
         String(16), nullable=False, default="own", server_default="own"
     )
-    relevancy_label: Mapped[Optional[str]] = mapped_column(String(32))
-    relevancy_score: Mapped[Optional[float]] = mapped_column()
-    relevancy_reasoning: Mapped[Optional[str]] = mapped_column(Text)
-    relevancy_classified_at: Mapped[Optional[datetime]] = mapped_column(
+    relevancy_label: Mapped[str | None] = mapped_column(String(32))
+    relevancy_score: Mapped[float | None] = mapped_column()
+    relevancy_reasoning: Mapped[str | None] = mapped_column(Text)
+    relevancy_classified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    last_opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     chunks: Mapped[list[Chunk]] = relationship(
         back_populates="document", cascade="all, delete-orphan"
@@ -164,7 +163,7 @@ class Memo(Base):
         index=True,
     )
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    model: Mapped[Optional[str]] = mapped_column(String(128))
+    model: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -182,24 +181,24 @@ class Redaction(Base):
         nullable=False,
         index=True,
     )
-    chunk_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    chunk_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("chunks.id", ondelete="SET NULL"),
     )
-    page: Mapped[Optional[int]] = mapped_column(Integer)
-    bbox: Mapped[Optional[list]] = mapped_column(JSONB)
+    page: Mapped[int | None] = mapped_column(Integer)
+    bbox: Mapped[list | None] = mapped_column(JSONB)
     text_span: Mapped[str] = mapped_column(Text, nullable=False)
     label: Mapped[str] = mapped_column(String(64), nullable=False)
-    confidence: Mapped[Optional[float]] = mapped_column()
-    reasoning: Mapped[Optional[str]] = mapped_column(Text)
+    confidence: Mapped[float | None] = mapped_column()
+    reasoning: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="pending", server_default="pending"
     )
-    modified_span: Mapped[Optional[str]] = mapped_column(Text)
+    modified_span: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AuditEvent(Base):
@@ -208,21 +207,21 @@ class AuditEvent(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    case_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    case_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("cases.id", ondelete="CASCADE"),
         index=True,
     )
-    document_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    document_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("documents.id", ondelete="SET NULL"),
         index=True,
     )
     actor: Mapped[str] = mapped_column(String(128), nullable=False, default="system")
     action: Mapped[str] = mapped_column(String(64), nullable=False)
-    target_type: Mapped[Optional[str]] = mapped_column(String(64))
-    target_id: Mapped[Optional[str]] = mapped_column(String(64))
-    summary: Mapped[Optional[str]] = mapped_column(Text)
+    target_type: Mapped[str | None] = mapped_column(String(64))
+    target_id: Mapped[str | None] = mapped_column(String(64))
+    summary: Mapped[str | None] = mapped_column(Text)
     event_metadata: Mapped[dict] = mapped_column(
         "metadata", JSONB, nullable=False, default=dict, server_default="{}"
     )
@@ -245,7 +244,7 @@ class DocumentAnalysis(Base):
     )
     kind: Mapped[str] = mapped_column(String(64), nullable=False)  # strengths_weaknesses
     content: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    model: Mapped[Optional[str]] = mapped_column(String(128))
+    model: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -273,7 +272,7 @@ class CaseAnalysis(Base):
     )
     kind: Mapped[str] = mapped_column(String(64), nullable=False)  # consolidated_brief
     content: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    model: Mapped[Optional[str]] = mapped_column(String(128))
+    model: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -303,23 +302,23 @@ class RedactionChallenge(Base):
         UUID(as_uuid=True), nullable=False, index=True
     )
     challenge_question: Mapped[str] = mapped_column(Text, nullable=False)
-    suggested_answer: Mapped[Optional[str]] = mapped_column(Text)
-    legal_basis: Mapped[Optional[str]] = mapped_column(Text)
-    risk_flag: Mapped[Optional[str]] = mapped_column(Text)
+    suggested_answer: Mapped[str | None] = mapped_column(Text)
+    legal_basis: Mapped[str | None] = mapped_column(Text)
+    risk_flag: Mapped[str | None] = mapped_column(Text)
     difficulty: Mapped[str] = mapped_column(
         String(32), nullable=False, default="standard", server_default="standard"
     )
-    inconsistency_peer_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    inconsistency_peer_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True)
     )
     lawyer_status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="pending", server_default="pending"
     )
-    lawyer_notes: Mapped[Optional[str]] = mapped_column(Text)
+    lawyer_notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Chunk(Base):
@@ -334,17 +333,23 @@ class Chunk(Base):
         nullable=False,
         index=True,
     )
-    page: Mapped[Optional[int]] = mapped_column(Integer)
+    page: Mapped[int | None] = mapped_column(Integer)
     ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
-    bbox: Mapped[Optional[list]] = mapped_column(JSONB)  # [x0, y0, x1, y1]
+    bbox: Mapped[list | None] = mapped_column(JSONB)  # [x0, y0, x1, y1]
     # Contextual Retrieval (Anthropic, Sept 2024): LLM-generated 1-2 sentence
     # situating context prepended before embedding. Raw ``text`` stays for
     # display; ``embedding`` is computed from context + "\n" + text so the
     # vector is enriched with the doc-level context the chunk was torn from.
-    context: Mapped[Optional[str]] = mapped_column(Text)
-    embedding: Mapped[Optional[list[float]]] = mapped_column(Vector(_EMBED_DIM))
-    token_count: Mapped[Optional[int]] = mapped_column(Integer)
+    context: Mapped[str | None] = mapped_column(Text)
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(_EMBED_DIM))
+    # Which model produced ``embedding``. Vectors are only ever compared with
+    # vectors from the same model (see rag/embeddings.py).
+    embedding_model: Mapped[str | None] = mapped_column(String(64))
+    # Weighted lexical index (context 'A', text 'B'), written at ingest.
+    # Deferred: never needed when loading chunk rows for display.
+    ts: Mapped[str | None] = mapped_column(TSVECTOR, deferred=True)
+    token_count: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -358,8 +363,8 @@ class Conversation(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    title: Mapped[Optional[str]] = mapped_column(String(512))
-    document_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    title: Mapped[str | None] = mapped_column(String(512))
+    document_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("documents.id", ondelete="SET NULL"),
         index=True,
@@ -389,7 +394,7 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(String(32), nullable=False)  # system|user|assistant
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    cache_key: Mapped[Optional[str]] = mapped_column(String(128))
+    cache_key: Mapped[str | None] = mapped_column(String(128))
     message_metadata: Mapped[dict] = mapped_column(
         "metadata", JSONB, nullable=False, default=dict, server_default="{}"
     )

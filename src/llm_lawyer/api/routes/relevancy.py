@@ -16,9 +16,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,11 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llm_lawyer import audit
 from llm_lawyer.config import get_settings
 from llm_lawyer.db.models import Chunk, Document, Memory
-from llm_lawyer.db.session import SessionLocal
+from llm_lawyer.db.session import new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
 from llm_lawyer.llm.structured import extract_json
-from llm_lawyer.rag.embeddings import embed_query
+from llm_lawyer.rag.embeddings import EmbeddingUnavailable, embed_query
 from llm_lawyer.rag.reranker import rerank_texts
 
 logger = logging.getLogger(__name__)
@@ -83,7 +83,7 @@ async def stream_relevancy(case_id: uuid.UUID):
     """Score every document in the case. Stream per-doc results."""
 
     async def gen():
-        async with SessionLocal() as session:
+        async with new_session() as session:
             s = get_settings()
             case_query = await _build_case_query(session, case_id)
             yield json.dumps({
@@ -92,7 +92,18 @@ async def stream_relevancy(case_id: uuid.UUID):
                 "query_preview": case_query[:160],
             }) + "\n"
 
-            qvec = await embed_query(case_query)
+            # The case query is embedded once per embedding model in use, so
+            # each document is scored against a vector from its own space.
+            qvecs: dict[str, list[float] | None] = {}
+
+            async def query_vector(model: str) -> list[float] | None:
+                if model not in qvecs:
+                    try:
+                        qvecs[model], _ = await embed_query(case_query, model=model)
+                    except EmbeddingUnavailable as e:
+                        logger.warning("relevancy: cannot embed query with %s: %s", model, e)
+                        qvecs[model] = None
+                return qvecs[model]
 
             # Only classify "own" documents; opposing production is not culled
             # for relevancy (PRD §4.7 is a separate pipeline).
@@ -115,24 +126,40 @@ async def stream_relevancy(case_id: uuid.UUID):
             relevancy_system = PROMPTS.render(PROMPTS.RELEVANCY_SYSTEM, memory_ctx)
 
             for d in docs:
-                # Pull distances for every chunk of this document.
-                distance = Chunk.embedding.cosine_distance(qvec).label("distance")
-                rows = (
+                # A document is embedded in one call, so its chunks share a model.
+                model = (
                     await session.execute(
-                        select(Chunk, distance)
-                        .where(Chunk.document_id == d.id)
-                        .order_by(distance)
-                        .limit(20)
+                        select(Chunk.embedding_model)
+                        .where(Chunk.document_id == d.id, Chunk.embedding.is_not(None))
+                        .limit(1)
                     )
-                ).all()
+                ).scalar_one_or_none()
+                qvec = await query_vector(model) if model else None
+                rows = []
+                if qvec is not None:
+                    distance = Chunk.embedding.cosine_distance(qvec).label("distance")
+                    rows = (
+                        await session.execute(
+                            select(Chunk, distance)
+                            .where(Chunk.document_id == d.id, Chunk.embedding_model == model)
+                            .order_by(distance)
+                            .limit(20)
+                        )
+                    ).all()
                 if not rows:
+                    # Unscored is not the same as irrelevant: if the embedder is
+                    # down, hand the document to the lawyer ("uncertain") rather
+                    # than silently culling it. Nothing is persisted either way.
                     yield json.dumps({
                         "type": "doc",
                         "document_id": str(d.id),
                         "title": d.title,
-                        "label": "irrelevant",
+                        "label": "irrelevant" if model is None else "uncertain",
                         "score": 0.0,
-                        "reasoning": "No indexed content.",
+                        "reasoning": (
+                            "No indexed content." if model is None
+                            else f"Not scored: embedding model {model} is unavailable."
+                        ),
                     }) + "\n"
                     continue
 
@@ -140,15 +167,11 @@ async def stream_relevancy(case_id: uuid.UUID):
                 score = _aggregate_score(distances)
 
                 # Rerank top candidates for a more accurate borderline score.
+                # rerank_texts degrades to input order on its own when Voyage is down.
                 top_texts = [r[0].text for r in rows[:10]]
-                try:
-                    reranked = await rerank_texts(
-                        case_query, top_texts, get_text=lambda t: t, top_k=5
-                    )
-                    # top_texts is list[str]; reranked returns strings in new order.
-                    top_for_llm = reranked
-                except Exception:
-                    top_for_llm = top_texts[:5]
+                top_for_llm = await rerank_texts(
+                    case_query, top_texts, get_text=lambda t: t, top_k=5
+                )
 
                 # Threshold band is the starting position; LLM always writes the
                 # "why" (PRD §4.4 requires plain-English reasoning for every
@@ -198,7 +221,7 @@ async def stream_relevancy(case_id: uuid.UUID):
                 d.relevancy_label = label
                 d.relevancy_score = display_score
                 d.relevancy_reasoning = reasoning
-                d.relevancy_classified_at = datetime.now(timezone.utc)
+                d.relevancy_classified_at = datetime.now(UTC)
 
                 # Audit logs the LLM confidence the UI shows, plus the raw
                 # cosine as a debug field — keeps the CSV export and the

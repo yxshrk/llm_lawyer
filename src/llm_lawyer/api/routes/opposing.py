@@ -17,19 +17,19 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 
 from llm_lawyer import audit
-from llm_lawyer.db.models import Chunk, Document, DocumentAnalysis, Memory
-from llm_lawyer.db.session import SessionDep, SessionLocal
+from llm_lawyer.db.models import Chunk, Document, DocumentAnalysis
+from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.integrations import web_search as websrch
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
 from llm_lawyer.llm.structured import extract_json
-from sqlalchemy import select as _sa_select
+from llm_lawyer.pipelines.redaction import format_chunk_batch
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["opposing"])
@@ -42,17 +42,6 @@ class OpposingReviewOut(BaseModel):
     model: str | None
 
 
-def _format_batch(chunks: list[Chunk]) -> str:
-    lines = ["<excerpts>"]
-    for c in chunks:
-        page = f" page={c.page + 1}" if c.page is not None else ""
-        lines.append(f"[chunk_ordinal={c.ordinal}{page}]")
-        lines.append(c.text)
-        lines.append("")
-    lines.append("</excerpts>")
-    return "\n".join(lines)
-
-
 @router.post("/documents/{document_id}/opposing_review/stream")
 async def stream_opposing_review(
     document_id: uuid.UUID,
@@ -60,7 +49,7 @@ async def stream_opposing_review(
     enable_web_search: Annotated[bool, Query()] = True,
 ):
     async def gen():
-        async with SessionLocal() as session:
+        async with new_session() as session:
             doc = await session.get(Document, document_id)
             if doc is None:
                 yield json.dumps({"type": "error", "message": "Document not found"}) + "\n"
@@ -157,7 +146,7 @@ async def stream_opposing_review(
                     result = await llm_client.chat_completion(
                         [
                             {"role": "system", "content": challenge_system},
-                            {"role": "user", "content": _format_batch(batch)},
+                            {"role": "user", "content": format_chunk_batch(batch)},
                         ],
                         task="structured",
                     )
@@ -208,7 +197,7 @@ async def stream_opposing_review(
                 # endpoint (which reads the most-recent analysis of that
                 # kind) picks up partial results. The final write overwrites
                 # the checkpoint with a newer row.
-                _checkpoint = DocumentAnalysis(
+                checkpoint = DocumentAnalysis(
                     document_id=document_id,
                     kind="opposing_review",
                     content={
@@ -224,7 +213,7 @@ async def stream_opposing_review(
                     },
                     model=result.model,
                 )
-                session.add(_checkpoint)
+                session.add(checkpoint)
                 await session.commit()
 
             # --- Stage 2: gap finder ---

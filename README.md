@@ -1,269 +1,148 @@
 # LLM Lawyer
 
-AI-driven legal document review platform. Stanford LLM x Hackathon.
+[![CI](https://github.com/yxshrk/llm_lawyer/actions/workflows/ci.yml/badge.svg)](https://github.com/yxshrk/llm_lawyer/actions/workflows/ci.yml)
 
-Case-scoped workspace with:
-- Persistent per-case memory (lawyer rules, client context, judge orders, firm KB) injected into every LLM call
-- AI-driven redaction suggestions with industry labels (PRIV, WP, PII, PHI, TS) + confidence + reasoning
-- Per-document memo generation and strengths/weaknesses analysis
-- Grounded, citation-backed chat per document
-- Multi-LLM backend with automatic fallback (OpenAI → Gemini → Groq)
+An LLM-assisted document-review platform for litigation, built at the Stanford LLM × Law Hackathon
+and hardened afterwards. A lawyer uploads a matter's documents; the system proposes redactions with
+a label, confidence, reasoning and the exact source span, rehearses the adversarial questions each
+accepted redaction will face, and reviews opposing counsel's production for weaknesses — with every
+decision written to an append-only audit trail.
+
+## What it does
+
+Three pipelines share one case workspace and one **Case Context Memo** (parties, jurisdiction, key
+issues, privilege rules…), which is injected into every LLM call.
+
+1. **Our production** — upload PDF/DOCX/email → parse → chunk → contextualise → embed → relevancy
+   triage → **redaction suggestions** under industry labels (PRIV, WP, PII, PHI, TS), each verified
+   against the source text → lawyer accepts / rejects / modifies.
+2. **Defence rehearsal** — for every accepted redaction, the question a judge or opposing counsel
+   would ask, a suggested answer and legal basis. A consistency scan flags near-identical passages
+   that were labelled differently and puts them first.
+3. **Opposing production** — challenges to opposing counsel's redactions and gaps in what they
+   produced, optionally grounded in live case-law search. Strictly isolated from our own documents.
+
+A **consolidated case brief** rolls all three up into a posture verdict and ranked actions (PDF export).
+
+## Engineering highlights
+
+| | Where |
+|---|---|
+| **Span verification.** The model is *asked* for verbatim spans; the pipeline *checks*. A proposal survives only if its text occurs in the chunk it cites (exactly or modulo whitespace). Both the JSON and streaming endpoints share one batch loop, so verification can't be skipped, and the number of dropped spans is reported to the UI. Lawyer-edited spans are held to the same rule. | [`pipelines/redaction.py`](src/llm_lawyer/pipelines/redaction.py), [`api/routes/redactions.py`](src/llm_lawyer/api/routes/redactions.py) |
+| **Multi-provider fallback.** OpenAI → Gemini → Groq through their OpenAI-compatible APIs, falling through on any SDK error *or* an empty 200. Per-provider kwargs (`max_completion_tokens` vs `max_tokens`) and bounded timeouts/retries mean a failing provider hands over in seconds. Each failure mode has a test. | [`llm/client.py`](src/llm_lawyer/llm/client.py), [`tests/test_llm_client.py`](tests/test_llm_client.py) |
+| **Prompt caching by construction.** System prompt + Case Context Memo first (stable per case), conversation history next (append-only), and the per-question retrieved excerpts last — so each turn's request is a prefix of the next. Cached tokens are read back from `usage` and returned per message. | [`llm/prompts.py::build_chat_messages`](src/llm_lawyer/llm/prompts.py) |
+| **Map-reduce summarisation.** Chunks are packed into token-bounded batches summarised concurrently under a semaphore (map), then synthesised with the case memo (reduce). Summaries are keyed by chunk ordinal, so a skipped or reordered item can't be attributed to the wrong chunk. | [`pipelines/summarise.py`](src/llm_lawyer/pipelines/summarise.py) |
+| **Retrieval.** Contextual Retrieval at ingest (one LLM call per document), legal-domain `voyage-law-2` embeddings, pgvector cosine over-fetch then a `rerank-2.5` cross-encoder. Scope (document / case / own-vs-opposing) is a WHERE clause on the vector query, never a post-filter. | [`rag/`](src/llm_lawyer/rag) |
+| **Embedding provenance.** The OpenAI fallback embedder emits vectors of the same width but a different space, so every chunk records the model that embedded it and queries are only compared with same-model vectors. | [`rag/embeddings.py`](src/llm_lawyer/rag/embeddings.py), [`alembic/versions/0011…`](alembic/versions/0011_chunk_embedding_model.py) |
+| **Append-only audit trail, enforced by the database.** Triggers reject UPDATE/DELETE/TRUNCATE on `audit_events`; only FK actions (document deletion nulls `document_id`) pass. Audit rows are written in the same transaction as the action. Decisions of record fail closed; informational events are isolated in a savepoint so they can't break the action. | [`audit.py`](src/llm_lawyer/audit.py), [`alembic/versions/0012…`](alembic/versions/0012_audit_append_only.py) |
+| **Evaluation.** A benchmark harness drives the real app in-process against a hand-labelled ground truth; checks carry severity, and asymmetric errors (relevant → "uncertain" is fine, relevant → "irrelevant" is a hard miss) are scored as such. | [`bench/`](src/llm_lawyer/bench) |
 
 ## Stack
 
-- **Backend**: FastAPI (async), SQLAlchemy 2 + asyncpg, Alembic
-- **Database**: Supabase Postgres + pgvector (hosted)
-- **File storage**: Supabase Storage
-- **LLM**: OpenAI (`gpt-5.2`) primary, Gemini + Groq fallback (all via OpenAI-compatible API)
-- **Embeddings**: Voyage `voyage-law-2` (legal-domain)
-- **PDF**: PyMuPDF; **DOCX**: python-docx
-- **Frontend**: Vite + React + TypeScript + Tailwind + `@uiw/react-md-editor`
-- **Package manager**: `uv` (backend), `npm` (frontend)
+FastAPI (async) · SQLAlchemy 2 + asyncpg · Alembic · Postgres + pgvector (Supabase) · Supabase
+Storage · OpenAI / Gemini / Groq · Voyage AI (`voyage-law-2`, `rerank-2.5`) · PyMuPDF ·
+python-docx · React 19 + TypeScript + Vite + Tailwind · `uv` / `npm`
 
-## Prerequisites
+## Running it
 
-- Python 3.11+
-- Node 20+
-- `uv` (`brew install uv`)
-- Supabase project with:
-  - `vector` extension enabled (`create extension if not exists vector;` in SQL editor)
-  - Storage bucket `docs` created
-- At least one LLM API key (OpenAI, Gemini, or Groq)
-- Voyage AI key for embeddings
-
-## Setup
-
-### 1. Backend
+Prerequisites: Python 3.11+, Node 20.19+, [`uv`](https://docs.astral.sh/uv/), a Postgres with the
+`vector` extension available (Supabase works), a Supabase Storage bucket, at least one LLM key and
+a Voyage key.
 
 ```bash
-cd llm_lawyer
-cp .env.example .env
-# fill in SUPABASE_URL, SUPABASE_KEY (service role), DATABASE_URL (session pooler,
-#   with scheme postgresql+asyncpg://), OPENAI_API_KEY / GEMINI_API_KEY / GROQ_API_KEY,
-#   VOYAGE_API_KEY
-
+# backend
+cp .env.example .env          # fill in the values
 uv sync
 uv run alembic upgrade head
-uv run uvicorn llm_lawyer.main:app --reload
-# → http://localhost:8000 (Swagger: /docs)
+uv run uvicorn llm_lawyer.main:app --reload     # http://localhost:8000/docs
+
+# frontend
+cd web
+cp .env.example .env          # optional; defaults to http://localhost:8000
+npm install
+npm run dev                   # http://localhost:5173
 ```
 
-### 2. Frontend
+## Tests
 
 ```bash
-cd web
-cp .env.example .env     # optional; default points at localhost:8000
-npm install
-npm run dev
-# → http://localhost:5173
+uv run pytest                                   # unit tests — no network, no database
+TEST_DATABASE_URL=postgresql+asyncpg://… \
+  uv run pytest                                 # + integration tests on a migrated Postgres
+uv run python -m llm_lawyer.bench               # scored benchmark against live models
 ```
 
-## Demo flow
+* **Unit** — fallback chain, span verification, map-reduce alignment, chunker invariants, prompt
+  ordering, embedding provenance, scorer semantics.
+* **Integration** (`-m db`) — the append-only triggers, audit savepoint/fail-closed behaviour,
+  scoped and model-partitioned retrieval, and every pipeline driven through the real FastAPI app
+  and database with only the network edges (LLM, embeddings, storage) faked.
+* **E2E** (`-m e2e`) — the full product against live providers; skipped unless keys and a database
+  are configured.
 
-1. **Create a case** at `/` — e.g. "Acme v. Widget Corp".
-2. **Add persistent memory** on the Memory tab (four rich-text editors):
-   - *Lawyer rules* — "flag SSN/DOB as PII; privileged as PRIV; pricing algorithms as TS"
-   - *Client context*, *Judge orders*, *Firm KB* — all injected into every prompt.
-3. **Upload a PDF or DOCX** on the Documents tab → auto-parsed, chunked, embedded, stored.
-4. **Open the document** → 3-column review workspace:
-   - Left: PDF preview (signed URL from Supabase Storage)
-   - Middle: Redaction suggestions — click **Run Redaction Analysis** to populate. Each card shows label color (PRIV=rose, PII=amber, TS=indigo), confidence %, reasoning; Accept / Reject / Modify.
-   - Right tabs: **Chat** (grounded Q&A with citations), **Memo** (on-demand map-reduce summary), **Strengths / Weaknesses** (structured JSON analysis).
+CI runs lint, migrations (including a downgrade/upgrade round-trip), and the unit + integration
+suites against `pgvector/pgvector:pg16`, plus frontend lint, type-check and build.
 
-## Architecture highlights
-
-**Persistent memory injection.** `llm/memory_ctx.py` fetches all memories for a case, groups by kind, formats as stable markdown, and injects at the head of every LLM call (chat, redaction, memo, S/W). Stable prefix → OpenAI's automatic prompt cache hits across follow-ups.
-
-**Multi-provider LLM client.** `llm/client.py` iterates `LLM_PROVIDERS` list (`openai,gemini,groq`), trying each and falling back on `RateLimitError` / `AuthenticationError` / `APIConnectionError`. All three providers use the same OpenAI Chat Completions protocol (Gemini + Groq via OpenAI-compatible endpoints).
-
-**Token-efficient analysis pipelines.**
-- *Redaction*: chunks are batched (5 per call) with structured JSON output.
-- *Memo / Strengths-Weaknesses*: map (one call to summarise all chunks) → reduce (one synthesis call). O(1) LLM calls per doc, not O(N).
-- *Case memory* is injected once per call; stable prefix benefits from prompt caching across a batch.
-
-**pgvector RAG.** `rag/retriever.py` runs cosine similarity in Postgres (`Chunk.embedding.cosine_distance`). Filtered by `document_id` for scoped chat.
-
-## Data model
-
-- `cases` (id, name, client_name, matter_type, description)
-- `memories` (case_id, kind: rule|client_context|judge_order|firm_kb, content markdown)
-- `documents` (case_id FK, title, source_type, storage_path, sha256, ...)
-- `chunks` (document_id FK, ordinal, page, text, bbox, embedding vector(1024))
-- `memos` (document_id FK, content, model)
-- `redactions` (document_id FK, chunk_id FK, page, bbox, text_span, label, confidence, reasoning, status)
-- `document_analyses` (document_id FK, kind, content JSONB, model)
-- `conversations` + `messages` (chat history)
-
-## Key endpoints
+## Project layout
 
 ```
-POST   /cases                              create case
-GET    /cases                              list cases
-GET    /cases/{id}/documents               docs in case
-POST   /cases/{id}/memories                add memory
-PUT    /cases/{id}/memories/{mid}          update memory
-
-POST   /documents (multipart: file, case_id)   upload+ingest
-GET    /documents/{id}                         metadata + signed URL
-
-POST   /documents/{id}/redactions/run          run LLM redaction analysis
-GET    /documents/{id}/redactions              list suggestions
-PATCH  /redactions/{id} {status, modified_span} review
-
-POST   /documents/{id}/memo                    generate memo
-POST   /documents/{id}/strengths_weaknesses    S/W JSON analysis
-
-POST   /chat {message, document_id, conversation_id}  grounded chat
+src/llm_lawyer/
+  api/routes/      HTTP layer: validation, orchestration, NDJSON streaming
+  pipelines/       framework-free logic: span verification, map-reduce summarisation
+  rag/             chunker, contextualizer, embeddings, retriever, reranker, ingest
+  llm/             provider client, prompt registry, conversation history
+  documents/       PDF/DOCX parsing, Supabase Storage
+  db/              SQLAlchemy models + session
+  audit.py         audit-trail writer
+  bench/           benchmark harness + scorers
+alembic/versions/  schema history (0001–0012)
+prompts/           curated redaction rules loaded into the redaction prompt
+web/               React frontend; web/src/lib/api.ts is the only network boundary
+data/              demo corpus + benchmark ground truth
 ```
 
-## Cuts / not yet shipped
+## API
 
-- Redacted-PDF export (PyMuPDF supports it; wire Monday)
-- Responsiveness tagging (responsive/non-responsive/questionable — legally distinct from redaction; separate feature)
-- PDF overlay for redaction bboxes (today we scroll-to-page via iframe; can upgrade to `react-pdf-viewer` with highlight plugin)
-- Auth (service is single-tenant for the demo)
+```
+POST   /cases                                  GET  /cases, /cases/{id}
+GET|POST /cases/{id}/memories                  PUT|DELETE /cases/{id}/memories/{mid}
+GET    /cases/{id}/documents?production_type=own|opposing
+POST   /documents  (multipart: file, case_id, production_type)
+GET    /documents, /documents/{id}             DELETE /documents/{id}
+POST   /cases/{id}/emails                      POST /cases/{id}/emails/{eid}/materialize
+
+POST   /cases/{id}/relevancy/stream                        NDJSON
+POST   /documents/{id}/redactions/stream | /run            NDJSON | JSON
+GET    /documents/{id}/redactions              PATCH /redactions/{rid}
+POST   /cases/{id}/qa/run                                  NDJSON
+GET    /cases/{id}/qa                          PATCH /redaction_challenges/{cid}
+POST   /documents/{id}/memo/stream | /memo                 NDJSON | JSON
+POST   /documents/{id}/strengths_weaknesses
+POST   /documents/{id}/opposing_review/stream              NDJSON
+POST   /cases/{id}/consolidated/stream                     NDJSON
+GET    /cases/{id}/consolidated.pdf
+POST   /chat   {message, document_id | case_id, conversation_id?}
+GET    /cases/{id}/audit, /cases/{id}/audit.csv
+```
+
+## Known limitations
+
+* **No authentication.** Single-tenant demo; the audit `actor` is a role string, not a user.
+  Per-user access would put the permission predicate into the retrieval query alongside the
+  existing scope filters.
+* **Ingestion is synchronous**, inside the upload request — fine for tens of pages, wrong for
+  hundreds. It belongs in a job queue with a progress row.
+* **Lexical search is indexed but not ranked.** Ingest writes a weighted `tsvector` (context `A`,
+  text `B`); retrieval doesn't yet fuse it with the dense results (reciprocal rank fusion is the
+  intended approach, since the two scores aren't on one scale).
+* **No OCR** — scanned PDFs are rejected as having no extractable text.
+* **The Voyage circuit breaker is per-process** and time-based, not shared or error-rate based.
+* **The benchmark ground truth is one hand-labelled case** — it catches regressions, it doesn't
+  establish absolute quality.
 
 ## Troubleshooting
 
-- **`TimeoutError` on migration**: your network blocks Postgres ports. Use VPN or phone hotspot — Supabase session pooler needs outbound port 5432.
-- **`insufficient_quota`**: add billing at platform.openai.com or paste a Gemini / Groq key.
-- **`socket.gaierror` on DB**: you're probably using the direct `db.*.supabase.co` host (IPv6-only). Switch to the session pooler URI (`aws-*.pooler.supabase.com`) and keep the scheme as `postgresql+asyncpg://`.
-- **Stale uvicorn state** after the two-Claude-sessions workflow: if a new symbol in `prompts.py` errors as `AttributeError` at runtime even though grep confirms it exists, uvicorn cached the half-applied module. `pkill -f uvicorn` and restart; clear `__pycache__` if it persists.
-
----
-
-# Technical Architecture
-
-This section is the onboarding map: what runs where, how a request flows, and which pieces to touch for a given change.
-
-## System at a glance
-
-```
-┌──────────────────────────┐        ┌──────────────────────────────────────┐
-│  Web (Vite + React + TS) │   ──▶  │  FastAPI (async) — llm_lawyer.main   │
-│  web/src/{pages,         │  HTTP  │  Routers: cases, documents,          │
-│   components, lib/api.ts}│ NDJSON │   redactions, relevancy, qa,         │
-└──────────────────────────┘        │   opposing, analyses, chat,          │
-                                    │   emails, audit_events, health       │
-                                    └───┬──────────────┬───────────────┬───┘
-                                        │              │               │
-                                        ▼              ▼               ▼
-                            ┌───────────────┐ ┌─────────────┐ ┌─────────────┐
-                            │ Supabase      │ │ Voyage (or  │ │ OpenAI /    │
-                            │  Postgres     │ │  OpenAI)    │ │  Gemini /   │
-                            │  + pgvector   │ │  embeddings │ │  Groq LLMs  │
-                            │ Supabase      │ │             │ │ (multi-     │
-                            │  Storage      │ │             │ │  provider   │
-                            │  (PDF/DOCX)   │ │             │ │  fallback)  │
-                            └───────────────┘ └─────────────┘ └─────────────┘
-```
-
-Three product pipelines (per PRD), all running against the same Postgres and sharing the same Case Context Memo:
-
-1. **Own-doc review** — upload → chunk → embed → relevancy classify → redaction suggest → lawyer accept/reject/modify.
-2. **Defense Q&A** — adversarial rehearsal over accepted redactions (iterative; priority-inconsistency + hard-low-confidence surfaced first).
-3. **Offense on opposing production** — redaction challenges + argument-gap finder, scoped strictly to `production_type='opposing'` docs.
-
-## Request flow (representative: redaction run)
-
-```
-User clicks "Run Redaction Analysis" in ReviewPage
-  ↓
-POST /documents/{id}/redactions/stream   (NDJSON)
-  ↓  src/llm_lawyer/api/routes/redactions.py::stream_redactions
-  │    1. Load Document + Chunks (scoped by document_id)
-  │    2. PROMPTS.load_memory_context(case_id) — pulls all Memory rows, maps kind → placeholder
-  │    3. PROMPTS.render(REDACTION_SYSTEM, memory_ctx) — stable system prefix
-  │    4. For each batch of 5 chunks:
-  │         a. llm_client.chat_completion(...)  (OpenAI → Gemini → Groq fallback)
-  │         b. extract_json → verify span exists in chunk text
-  │         c. INSERT redaction row, flush, yield NDJSON event
-  ↓
-Frontend streams cards into the review queue
-  ↓
-PATCH /redactions/{id} {status, modified_span}
-  ↓ audit.log_event("redaction_accepted"|"rejected"|"modified")
-```
-
-Same shape for relevancy, opposing, Q&A — each uses a streaming NDJSON generator with its own system prompt and per-row audit events.
-
-## Layers
-
-| Layer | Path | Responsibility |
-|---|---|---|
-| HTTP routes | `src/llm_lawyer/api/routes/*.py` | Request/response, validation, orchestration, audit logging |
-| Prompts | `src/llm_lawyer/llm/prompts.py` + `prompts/rules.md` | System prompts with named placeholders, `load_memory_context`, `render()` |
-| LLM client | `src/llm_lawyer/llm/client.py` | Multi-provider fallback (OpenAI Chat-Completions protocol for all three) |
-| Embeddings / retrieval | `src/llm_lawyer/rag/{embeddings,retriever,reranker,chunker}.py` | Voyage `voyage-law-2` → pgvector cosine → Voyage reranker |
-| Document ingest | `src/llm_lawyer/documents/{pdf,docx,storage}.py` | Parse, chunk, upload to Supabase Storage |
-| DB | `src/llm_lawyer/db/{models,session,base}.py` + `alembic/versions/` | SQLAlchemy 2 async + Alembic migrations |
-| Audit | `src/llm_lawyer/audit.py` | Single `log_event()` helper called from every mutating route |
-| Frontend | `web/src/pages/*`, `web/src/components/*`, `web/src/lib/api.ts` | Vite + React + TS; `api.ts` is the one network boundary |
-
-## Data model (abridged)
-
-- `cases` — matter root. Every AI feature is scoped by `case_id`.
-- `memories(kind, content)` — the Case Context Memo. `kind ∈ {case_summary, parties, jurisdiction, key_legal_issues, privilege_rules, key_custodians, key_date_range, custom_rules}`. Rendered into every LLM system prompt via `PROMPTS.load_memory_context`.
-- `documents(case_id, production_type, storage_path, relevancy_label, ...)` — `production_type ∈ {own, opposing}` is the hard boundary that keeps Pipelines 1/2 and Pipeline 3 separated.
-- `chunks(document_id, page, ordinal, text, bbox, embedding vector(1024))` — pgvector index.
-- `redactions(document_id, chunk_id, text_span, label, confidence, status, modified_span)` — Pipeline 1 output; `status ∈ {pending, accepted, rejected, modified}`.
-- `redaction_challenges(case_id, redaction_id, run_id, challenge_question, suggested_answer, legal_basis, risk_flag, difficulty, inconsistency_peer_id, lawyer_status)` — Pipeline 2 output; `lawyer_status ∈ {pending, prepared, needs_work, will_revise}`.
-- `document_analyses(document_id, kind, content JSONB)` — kind ∈ {`memo`, `strengths_weaknesses`, `opposing_review`}.
-- `audit_events(case_id, document_id, actor, action, target_type, target_id, summary, metadata)` — append-only.
-- `conversations + messages` — chat history.
-
-## Case Context Memo — how it reaches the LLM
-
-The memo is the single source of truth for what the case is about. Every AI call gets it as a stable system-prompt prefix:
-
-```python
-# in every pipeline route:
-memory_ctx = await PROMPTS.load_memory_context(session, case_id)
-system    = PROMPTS.render(PROMPTS.<PIPELINE>_SYSTEM, memory_ctx)
-messages  = [{"role": "system", "content": system}, ...]
-```
-
-`load_memory_context` groups `Memory` rows by `kind → placeholder`, concatenating multi-row kinds. Missing kinds render as `"(none)"` so templates never `KeyError`. The same prefix across calls is what lets OpenAI's automatic prompt cache hit.
-
-> `prompts/case_context_memo.md` is **reference for humans only** — nothing loads it at runtime. The live memo is the `memories` table.
-
-## Pipeline isolation (own vs opposing)
-
-- `documents.production_type` set at upload, never changed.
-- `relevancy.stream_relevancy` filters `production_type == 'own'` at the DB query (not just retrieval).
-- `opposing.py` rejects any document with `production_type != 'opposing'` at the route entry.
-- `retriever.retrieve()` scopes by `document_id`; callers always pass one for own-doc flows.
-
-This is the guarantee that opposing counsel's production never mixes into the client's own-doc chat, memo, redaction, or Q&A context.
-
-## Multi-LLM fallback
-
-`llm/client.py` walks `LLM_PROVIDERS` (default `openai,gemini,groq`) and retries on `RateLimitError | AuthenticationError | APIConnectionError`. Gemini and Groq are called through their OpenAI-compatible endpoints, so the `chat_completion` call site is identical across all three.
-
-Embeddings have a parallel fallback: Voyage `voyage-law-2` primary → OpenAI `text-embedding-3-large` on rate-limit.
-
-## Audit trail
-
-`audit.log_event(session, action, case_id, ..., actor, metadata)` is called synchronously inside the same transaction as the mutating change. Every PRD §8 event class has a call site. Export is `GET /cases/{id}/audit.csv`. Rows are never updated or deleted by API.
-
-**Known gaps** — memo lifecycle events and some analysis generation are not yet logged; `actor` is a static string pending auth.
-
-## Migrations
-
-Alembic linear history: `0001_init → 0002_cases → 0003_emails → 0004_production_type → 0005_relevancy_audit → 0006_case_cascade → 0007_qa_challenges`.
-
-When two Claude sessions are working in parallel, **only one owns the next revision**. Generate on a branch, merge heads at the end. Never `alembic upgrade` against the shared Supabase instance from two sessions at once.
-
-## Frontend
-
-- `App.tsx` → `CasesPage` → `CasePage` (tabs: Our Pipeline / Opposing / Case Context / Audit / Consolidated) → `ReviewPage` (3-col doc workspace).
-- `lib/api.ts` is the **only** place that calls `fetch`. Every route has a typed wrapper. NDJSON endpoints expose `async function*` generators (e.g. `streamRelevancy`, `streamRedactions`, `streamQa`).
-- `components/ActivityConsole.tsx` surfaces the NDJSON event stream so the user sees progress without opening devtools.
-
-## Known deviations from PRD
-
-- **Auth** not implemented — single-tenant demo; `actor` is a constant string.
-- **OCR** not implemented — scanned PDFs silently produce empty chunks.
-- **Retention** not implemented — documents persist indefinitely; `case_id` FK cascade was tightened in migration `0006` to limit orphaning.
-- **Pipeline 2 re-trigger** currently regenerates all challenges; PRD §6.4 requires re-challenging only revised redactions.
-- See PR-specific review notes for the shortlist of follow-ups.
+* **`TimeoutError` during migrations** — the network blocks outbound 5432; use another network.
+* **`socket.gaierror` on the database** — the direct `db.*.supabase.co` host is IPv6-only; use the
+  session-pooler URI (`aws-*.pooler.supabase.com`) with the `postgresql+asyncpg://` scheme.
+* **`insufficient_quota`** — add billing to the OpenAI key or rely on the Gemini / Groq fallback.

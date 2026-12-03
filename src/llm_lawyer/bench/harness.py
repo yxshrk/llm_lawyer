@@ -39,9 +39,9 @@ async def preflight() -> Preflight:
         try:
             from sqlalchemy import text
 
-            from llm_lawyer.db.session import engine
+            from llm_lawyer.db.session import get_engine
 
-            async with engine.connect() as conn:
+            async with get_engine().connect() as conn:
                 await conn.execute(text("SELECT 1"))
                 await conn.execute(text("SELECT 1 FROM case_analyses LIMIT 1"))
         except Exception as e:
@@ -58,7 +58,7 @@ class AppHarness:
         self._client: httpx.AsyncClient | None = None
         self.case_id: str | None = None
 
-    async def __aenter__(self) -> "AppHarness":
+    async def __aenter__(self) -> AppHarness:
         from llm_lawyer.main import app
 
         transport = httpx.ASGITransport(app=app)
