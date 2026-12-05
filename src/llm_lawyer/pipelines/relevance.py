@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -40,6 +41,11 @@ LABELS: tuple[Label, ...] = ("relevant", "uncertain", "irrelevant")
 
 MAX_EVIDENCE = 3
 MAX_QUOTE_CHARS = 500
+
+# Text that looks like it is trying to close or open the prompt's document
+# wrapper. The wrapper's tag is random per call, so it can't actually be
+# closed; a document that tries anyway is never filed as irrelevant unseen.
+_DELIMITER_LIKE = re.compile(r"</?\s*document", re.IGNORECASE)
 
 _LABEL_ALIASES: dict[str, Label] = {
     "relevant": "relevant",
@@ -141,6 +147,10 @@ def parse_decision(response_text: str, document_text: str, issue_order: Sequence
     # An issue the model quoted for counts even if it forgot to list it.
     issues |= {e.issue for e in evidence if e.issue}
 
+    if label == "irrelevant" and _DELIMITER_LIKE.search(document_text):
+        note = "Contains markup resembling the review prompt's delimiters; needs a lawyer."
+        return Decision("uncertain", [], [], f"{reasoning} ({note})" if reasoning else note,
+                        None, rejected)
     if label == "irrelevant":
         return Decision("irrelevant", [], [], reasoning, confidence, rejected)
 
@@ -233,10 +243,13 @@ def document_windows(
     return [join_chunks([c.text for c in group]) for group in pack_batches(chunks, max_tokens)]
 
 
-def format_document(title: str, text: str, *, part: int, parts: int) -> str:
+def format_document(title: str, text: str, *, part: int, parts: int, tag: str | None = None) -> str:
+    """Wrap the document in a tag the document itself can't predict, so its
+    text can't close the wrapper and pose as instructions."""
+    tag = tag or f"document_{secrets.token_hex(6)}"
     where = f' part="{part} of {parts}"' if parts > 1 else ""
-    safe_title = title.replace('"', "'")
-    return f'<document title="{safe_title}"{where}>\n{text}\n</document>'
+    safe_title = title.replace('"', "'").replace("<", "‹").replace(">", "›")
+    return f'<{tag} title="{safe_title}"{where}>\n{text}\n</{tag}>'
 
 
 async def review_document(
