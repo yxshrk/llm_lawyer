@@ -24,6 +24,7 @@ from llm_lawyer.api.routes import (
     qa,
     redactions,
     relevancy,
+    rubric,
 )
 from llm_lawyer.config import get_settings
 
@@ -57,6 +58,7 @@ def create_app() -> FastAPI:
     app.include_router(analyses.router)
     app.include_router(opposing.router)
     app.include_router(qa.router)
+    app.include_router(rubric.router)
     app.include_router(relevancy.router)
     app.include_router(audit_events.router)
     app.include_router(chat.router)

@@ -1,5 +1,13 @@
 const BASE_URL = (import.meta.env.VITE_API_URL ?? "http://localhost:8000").replace(/\/$/, "");
 
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
     ...init,
@@ -10,7 +18,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`${res.status} ${res.statusText}: ${text}`);
+    throw new ApiError(res.status, `${res.status} ${res.statusText}: ${text}`);
   }
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
@@ -309,6 +317,37 @@ export interface OpposingGap {
   recommended_action: string;
 }
 
+export interface RubricIssue {
+  id: string;
+  title: string;
+  description: string;
+  key_terms: string[];
+}
+
+export interface RubricPerson {
+  name: string;
+  identifiers: string[];
+  role: string | null;
+}
+
+export interface Rubric {
+  issues: RubricIssue[];
+  key_people: RubricPerson[];
+  date_from: string | null;
+  date_to: string | null;
+  key_terms: string[];
+  not_relevant: string[];
+}
+
+/** A saved rubric version, or an unsaved draft (id/version null). */
+export interface RubricVersion {
+  id: UUID | null;
+  version: number | null;
+  created_by: string | null;
+  created_at: string | null;
+  rubric: Rubric;
+}
+
 // ===== API =====
 export const api = {
   // Cases
@@ -316,6 +355,23 @@ export const api = {
   getCase: (id: UUID) => request<Case>(`/cases/${id}`),
   createCase: (data: Partial<Case>) =>
     request<Case>("/cases", { method: "POST", body: JSON.stringify(data) }),
+
+  // Relevance rubric
+  getRubric: async (caseId: UUID): Promise<RubricVersion | null> => {
+    try {
+      return await request<RubricVersion>(`/cases/${caseId}/rubric`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null;
+      throw e;
+    }
+  },
+  draftRubric: (caseId: UUID) =>
+    request<RubricVersion>(`/cases/${caseId}/rubric/draft`, { method: "POST" }),
+  saveRubric: (caseId: UUID, rubric: Rubric) =>
+    request<RubricVersion>(`/cases/${caseId}/rubric`, {
+      method: "PUT",
+      body: JSON.stringify(rubric),
+    }),
 
   // Memories
   listMemories: (caseId: UUID) => request<Memory[]>(`/cases/${caseId}/memories`),

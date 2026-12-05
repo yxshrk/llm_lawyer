@@ -14,6 +14,7 @@ import { EmailModal } from "../components/EmailModal";
 import { UploadStepper } from "../components/UploadStepper";
 import { Loader } from "../components/Loader";
 import { QaPanel } from "../components/QaPanel";
+import { RubricEditor } from "../components/RubricEditor";
 import { ActivityConsole, type ActivityEvent } from "../components/ActivityConsole";
 import { useActivityLog } from "../lib/useActivityLog";
 import type { AuditEvent } from "../lib/api";
@@ -770,6 +771,7 @@ function CaseContextTab({
             onChanged={onChanged}
           />
         ))}
+        <RubricEditor caseId={caseId} />
       </div>
     </div>
   );

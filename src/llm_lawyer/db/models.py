@@ -3,6 +3,8 @@
 Groups (FK relationships in parentheses):
 - :class:`Case` — a legal matter; owns documents, emails, memory, challenges.
 - :class:`Memory` (→ Case) — Case Context Memo entries per PRD §4.3.
+- :class:`RelevanceRubric` (→ Case) — versioned relevance criteria (issues,
+  key people, date range, terms) every relevance decision is made against.
 - :class:`Email` (→ Case) — raw email metadata; may be materialised into
   a :class:`Document` so it flows through Pipeline 1 / 2.
 - :class:`Document` (→ Case, Email) — the unit of review; has chunks,
@@ -31,6 +33,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
@@ -76,6 +79,33 @@ class Memory(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class RelevanceRubric(Base):
+    """The criteria relevance review applies, as a lawyer saved them.
+
+    Saving inserts a new version rather than editing in place, so every
+    relevance decision can point at the exact criteria it was made under.
+    ``content`` is a :class:`llm_lawyer.pipelines.rubric.Rubric`.
+    """
+    __tablename__ = "relevance_rubrics"
+    __table_args__ = (UniqueConstraint("case_id", "version"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    case_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("cases.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False, default="lawyer")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 
