@@ -30,8 +30,8 @@ async def preflight() -> Preflight:
     s = get_settings()
     if not s.database_url:
         problems.append("DATABASE_URL is not set")
-    if not (s.openai_api_key or s.gemini_api_key or s.groq_api_key):
-        problems.append("no LLM provider key set (openai/gemini/groq)")
+    if not (s.anthropic_api_key or s.openai_api_key or s.gemini_api_key or s.groq_api_key):
+        problems.append("no LLM provider key set (anthropic/openai/gemini/groq)")
     if not s.voyage_api_key:
         problems.append("VOYAGE_API_KEY is not set (embeddings/relevancy)")
 

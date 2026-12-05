@@ -36,8 +36,8 @@ A **consolidated case brief** rolls all three up into a posture verdict and rank
 | **Measured, not asserted.** Lawyer decisions keep what the AI said. Random samples of the AI's two piles (under the current rubric) estimate precision and elusion (Wilson intervals) and from them recall, with a conservative range, withheld while any document still awaits a decision. Overrulings feed back into the reviewer's prompt as precedents. Redaction, the Q&A rehearsal and the privilege log cover only documents going into production. | [`pipelines/metrics.py`](src/llm_lawyer/pipelines/metrics.py), [`api/routes/relevance_qc.py`](src/llm_lawyer/api/routes/relevance_qc.py), [`db/relevance.py`](src/llm_lawyer/db/relevance.py) |
 | **Untrusted documents.** Each document is wrapped in a tag with a random name per call, so its text can't close the wrapper and pose as instructions. A document containing delimiter-like markup can't be filed as not relevant, and document titles never enter a system prompt. | [`pipelines/relevance.py::format_document`](src/llm_lawyer/pipelines/relevance.py) |
 | **Span verification.** The model is *asked* for verbatim spans; the pipeline *checks*. A proposal survives only if its text occurs in the chunk it cites (exactly or modulo whitespace). Both the JSON and streaming endpoints share one batch loop, so verification can't be skipped, and the number of dropped spans is reported to the UI. Lawyer-edited spans are held to the same rule. | [`pipelines/redaction.py`](src/llm_lawyer/pipelines/redaction.py), [`api/routes/redactions.py`](src/llm_lawyer/api/routes/redactions.py) |
-| **Multi-provider fallback.** OpenAI → Gemini → Groq through their OpenAI-compatible APIs, falling through on any SDK error *or* an empty 200. Per-provider kwargs (`max_completion_tokens` vs `max_tokens`) and bounded timeouts/retries mean a failing provider hands over in seconds. Each failure mode has a test. | [`llm/client.py`](src/llm_lawyer/llm/client.py), [`tests/test_llm_client.py`](tests/test_llm_client.py) |
-| **Prompt caching by construction.** System prompt + Case Context Memo first (stable per case), conversation history next (append-only), and the per-question retrieved excerpts last — so each turn's request is a prefix of the next. Cached tokens are read back from `usage` and returned per message. | [`llm/prompts.py::build_chat_messages`](src/llm_lawyer/llm/prompts.py) |
+| **Multi-provider fallback.** Claude (through the Anthropic SDK) → OpenAI → Gemini → Groq (through their OpenAI-compatible APIs), skipping any without a key and falling through on any SDK error, an empty 200, a refusal or a reply cut off at `max_tokens`. Per-provider kwargs (`max_completion_tokens` vs `max_tokens`; effort instead of temperature for Claude) and bounded timeouts/retries mean a failing provider hands over in seconds. Each failure mode has a test. | [`llm/client.py`](src/llm_lawyer/llm/client.py), [`llm/anthropic_provider.py`](src/llm_lawyer/llm/anthropic_provider.py), [`tests/test_llm_client.py`](tests/test_llm_client.py) |
+| **Prompt caching by construction.** System prompt + Case Context Memo first (stable per case), conversation history next (append-only), and the per-question retrieved excerpts last — so each turn's request is a prefix of the next. OpenAI caches long prefixes automatically; for Claude the system prompt carries an explicit cache breakpoint. Cached tokens are read back from `usage` and returned per message. | [`llm/prompts.py::build_chat_messages`](src/llm_lawyer/llm/prompts.py) |
 | **Map-reduce summarisation.** Chunks are packed into token-bounded batches summarised concurrently under a semaphore (map), then synthesised with the case memo (reduce). Summaries are keyed by chunk ordinal, so a skipped or reordered item can't be attributed to the wrong chunk. | [`pipelines/summarise.py`](src/llm_lawyer/pipelines/summarise.py) |
 | **Retrieval.** Contextual Retrieval at ingest (one LLM call per document), legal-domain `voyage-law-2` embeddings, pgvector cosine over-fetch then a `rerank-2.5` cross-encoder. Scope (document / case / own-vs-opposing) is a WHERE clause on the vector query, never a post-filter. | [`rag/`](src/llm_lawyer/rag) |
 | **Embedding provenance.** The OpenAI fallback embedder emits vectors of the same width but a different space, so every chunk records the model that embedded it and queries are only compared with same-model vectors. | [`rag/embeddings.py`](src/llm_lawyer/rag/embeddings.py), [`alembic/versions/0011…`](alembic/versions/0011_chunk_embedding_model.py) |
@@ -47,14 +47,14 @@ A **consolidated case brief** rolls all three up into a posture verdict and rank
 ## Stack
 
 FastAPI (async) · SQLAlchemy 2 + asyncpg · Alembic · Postgres + pgvector (Supabase) · Supabase
-Storage · OpenAI / Gemini / Groq · Voyage AI (`voyage-law-2`, `rerank-2.5`) · PyMuPDF ·
+Storage · Anthropic Claude / OpenAI / Gemini / Groq · Voyage AI (`voyage-law-2`, `rerank-2.5`) · PyMuPDF ·
 python-docx · React 19 + TypeScript + Vite + Tailwind · `uv` / `npm`
 
 ## Running it
 
 Prerequisites: Python 3.11+, Node 20.19+, [`uv`](https://docs.astral.sh/uv/), a Postgres with the
-`vector` extension available (Supabase works), a Supabase Storage bucket, at least one LLM key and
-a Voyage key.
+`vector` extension available (Supabase works), a Supabase Storage bucket, at least one LLM key
+(Anthropic, OpenAI, Gemini or Groq; tried in `LLM_PROVIDERS` order) and a Voyage key for embeddings.
 
 ```bash
 # backend
