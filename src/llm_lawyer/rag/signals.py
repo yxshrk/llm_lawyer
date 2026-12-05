@@ -30,13 +30,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import any_, bindparam, func, literal, select, text
+from sqlalchemy import any_, bindparam, func, select, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.types import Text
 
 from llm_lawyer.db.models import Chunk, Document, Email
+from llm_lawyer.db.relevance import uuid_array
 from llm_lawyer.pipelines.rubric import Issue, Person, Rubric
 from llm_lawyer.rag.embeddings import EmbeddingUnavailable, embed_queries
 
@@ -129,11 +130,6 @@ def issue_query(issue: Issue) -> str:
     return ". ".join(p for p in parts if p)
 
 
-def _ids_param(ids: Sequence[uuid.UUID]):
-    # One array parameter instead of an IN list: no bind-parameter limit.
-    return literal(list(ids), ARRAY(PG_UUID(as_uuid=True)))
-
-
 _TERM_HITS = text(
     "SELECT DISTINCT c.document_id, t.term "
     "FROM chunks c JOIN unnest(:terms) AS t(term) "
@@ -156,7 +152,7 @@ async def gather_signals(
     headers = await session.execute(
         select(Document.id, Email.from_addr, Email.to_addrs, Email.timestamp)
         .join(Email, Document.email_id == Email.id)
-        .where(Document.id == any_(_ids_param(doc_ids)))
+        .where(Document.id == any_(uuid_array(doc_ids)))
     )
     for doc_id, sender, recipients, sent_at in headers:
         sig = signals[doc_id]
@@ -178,7 +174,7 @@ async def gather_signals(
     models = (
         await session.execute(
             select(Chunk.embedding_model)
-            .where(Chunk.document_id == any_(_ids_param(doc_ids)), Chunk.embedding.is_not(None))
+            .where(Chunk.document_id == any_(uuid_array(doc_ids)), Chunk.embedding.is_not(None))
             .distinct()
         )
     ).scalars().all()
@@ -194,7 +190,7 @@ async def gather_signals(
             rows = await session.execute(
                 select(Chunk.document_id, similarity)
                 .where(
-                    Chunk.document_id == any_(_ids_param(doc_ids)),
+                    Chunk.document_id == any_(uuid_array(doc_ids)),
                     Chunk.embedding_model == model,
                 )
                 .group_by(Chunk.document_id)

@@ -19,6 +19,15 @@ in the order they finish.
 Either way a lawyer's decision is never overwritten, including one made while
 the run is in progress.
 
+Exact duplicates (same ``sha256``) get one decision. If a copy already has a
+lawyer's decision, or an AI decision under the current rubric, the others
+inherit it without being read. Otherwise the earliest copy is read and the
+rest inherit its decision (``relevancy_source = "duplicate"``, pointing at
+it through ``relevancy_basis_id``). Families (an email and its attachments)
+are not decided here: they are produced whole, which
+:func:`llm_lawyer.db.relevance.relevant_families` works out from the current
+decisions.
+
 Opposing counsel's production is not reviewed for relevance; it has its own
 pipeline (``opposing.py``).
 """
@@ -36,13 +45,13 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import any_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
-from llm_lawyer.api.routes.rubric import latest_rubric
 from llm_lawyer.config import get_settings
 from llm_lawyer.db.models import Case, Chunk, Document
+from llm_lawyer.db.relevance import latest_rubric, uuid_array
 from llm_lawyer.db.session import new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
@@ -91,29 +100,89 @@ async def _documents_to_review(
     return list((await session.execute(stmt.order_by(Document.created_at))).scalars())
 
 
-async def _load_page(
-    session: AsyncSession, ids: Sequence[uuid.UUID], window_tokens: int
-) -> list[tuple[uuid.UUID, str, list[str]]]:
-    """(id, title, windows) per document. Selects chunk text only, never the
-    embedding vectors."""
-    titles = dict(
-        (await session.execute(select(Document.id, Document.title).where(Document.id.in_(ids))))
-        .tuples()
-        .all()
+async def _titles(session: AsyncSession, ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str]:
+    rows = await session.execute(
+        select(Document.id, Document.title).where(Document.id == any_(uuid_array(ids)))
     )
+    return dict(rows.tuples().all())
+
+
+async def _load_windows(
+    session: AsyncSession, ids: Sequence[uuid.UUID], window_tokens: int
+) -> dict[uuid.UUID, list[str]]:
+    """Each document's text as review windows. Selects chunk text only, never
+    the embedding vectors."""
     chunks: dict[uuid.UUID, list[Any]] = defaultdict(list)
     rows = await session.execute(
         select(Chunk.document_id, Chunk.ordinal, Chunk.text, Chunk.token_count)
-        .where(Chunk.document_id.in_(ids))
+        .where(Chunk.document_id == any_(uuid_array(ids)))
         .order_by(Chunk.document_id, Chunk.ordinal)
     )
     for row in rows:
         chunks[row.document_id].append(row)
-    return [
-        (doc_id, titles[doc_id], document_windows(chunks[doc_id], window_tokens))
-        for doc_id in ids
-        if doc_id in titles  # deleted since the run started
-    ]
+    return {doc_id: document_windows(chunks[doc_id], window_tokens) for doc_id in ids}
+
+
+@dataclass
+class _Plan:
+    """Which documents get read, and which inherit an exact duplicate's decision."""
+
+    review: list[uuid.UUID]
+    # Inherit from a copy decided before this run (by a lawyer, or by the AI
+    # under the current rubric): no reading needed.
+    copy_now: dict[uuid.UUID, uuid.UUID]
+    # Inherit from a copy read in this run, once its decision is saved.
+    copy_after: dict[uuid.UUID, list[uuid.UUID]]
+
+    @property
+    def duplicates(self) -> int:
+        return len(self.copy_now) + sum(map(len, self.copy_after.values()))
+
+
+async def _plan(session: AsyncSession, run: _Run, doc_ids: list[uuid.UUID]) -> _Plan:
+    shas = dict(
+        (
+            await session.execute(
+                select(Document.id, Document.sha256).where(Document.id == any_(uuid_array(doc_ids)))
+            )
+        ).tuples().all()
+    )
+    in_run = set(doc_ids)
+    reusable: dict[str, uuid.UUID] = {}
+    wanted = {sha for sha in shas.values() if sha}
+    if wanted:
+        decided = await session.execute(
+            select(Document.id, Document.sha256, Document.relevancy_source,
+                   Document.relevancy_rubric_id)
+            .where(
+                Document.case_id == run.case_id,
+                Document.production_type == "own",
+                Document.sha256.in_(wanted),
+                Document.relevancy_label.is_not(None),
+            )
+            # A lawyer's decision wins over the AI's; then the oldest copy.
+            .order_by((Document.relevancy_source != "lawyer"), Document.created_at)
+        )
+        for doc_id, sha, source, rubric_id in decided:
+            if doc_id in in_run or sha in reusable:
+                continue
+            if source == "lawyer" or rubric_id == run.rubric_id:
+                reusable[sha] = doc_id
+
+    plan = _Plan([], {}, {})
+    first_copy: dict[str, uuid.UUID] = {}
+    for doc_id in doc_ids:  # upload order, so the earliest copy is the one read
+        sha = shas.get(doc_id)
+        if sha in reusable:
+            plan.copy_now[doc_id] = reusable[sha]
+        elif sha in first_copy:
+            plan.copy_after[first_copy[sha]].append(doc_id)
+        else:
+            plan.review.append(doc_id)
+            if sha:
+                first_copy[sha] = doc_id
+                plan.copy_after[doc_id] = []
+    return plan
 
 
 async def _save(
@@ -166,58 +235,148 @@ async def _save(
     return True
 
 
+async def _copy(
+    session: AsyncSession, run: _Run, target: uuid.UUID, basis_id: uuid.UUID
+) -> Document | None:
+    """Give ``target`` the decision of its exact duplicate ``basis_id``.
+    Returns the basis, or None if there was nothing to copy or the target
+    was decided by a lawyer (or deleted) meanwhile."""
+    basis = (
+        await session.execute(
+            select(Document)
+            .where(Document.id == basis_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if basis is None or basis.relevancy_label is None:
+        return None
+    # Point at the original decision, not at another copy of it.
+    origin = basis.relevancy_basis_id if basis.relevancy_source == "duplicate" else basis.id
+    result = await session.execute(
+        update(Document)
+        .where(Document.id == target, _NOT_LAWYER_DECIDED)
+        .values(
+            relevancy_label=basis.relevancy_label,
+            relevancy_score=basis.relevancy_score,
+            relevancy_reasoning=basis.relevancy_reasoning,
+            relevancy_issues=basis.relevancy_issues,
+            relevancy_evidence=basis.relevancy_evidence,
+            relevancy_source="duplicate",
+            relevancy_basis_id=origin or basis.id,
+            relevancy_signals=None,
+            relevancy_rubric_id=run.rubric_id,
+            relevancy_classified_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await session.rollback()
+        return None
+    await audit.log_event(
+        session,
+        action="relevancy_classified",
+        case_id=run.case_id,
+        document_id=target,
+        actor="ai",
+        summary=f"{basis.relevancy_label} · exact duplicate of {basis.title}",
+        metadata={
+            "label": basis.relevancy_label,
+            "duplicate_of": str(origin or basis.id),
+            "basis_source": basis.relevancy_source,
+            "rubric_version": run.rubric_version,
+        },
+    )
+    await session.commit()
+    return basis
+
+
 async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIterator[str]:
     s = get_settings()
     semaphore = asyncio.Semaphore(s.llm_max_concurrency)
     counts: Counter[str] = Counter()
-    yield _line(type="started", total=len(doc_ids), skipped=skipped,
-                rubric_version=run.rubric_version)
 
     async with new_session() as session:
-        signals = await gather_signals(session, doc_ids, run.rubric)
-        # Likeliest-relevant first; ties keep upload order (sort is stable).
-        doc_ids = sorted(doc_ids, key=lambda d: signals[d].priority, reverse=True)
+        plan = await _plan(session, run, doc_ids)
+        titles = await _titles(session, doc_ids)
+        yield _line(type="started", total=len(doc_ids), skipped=skipped,
+                    duplicates=plan.duplicates, rubric_version=run.rubric_version)
 
-        async def review(doc_id: uuid.UUID, title: str, windows: list[str]):
+        async def copies(targets: list[uuid.UUID], basis_id: uuid.UUID) -> AsyncIterator[str]:
+            for target in targets:
+                base = {"type": "doc", "document_id": str(target), "title": titles.get(target)}
+                basis = await _copy(session, run, target, basis_id)
+                if basis is None:
+                    counts["skipped"] += 1
+                    yield _line(**base, skipped="decided by a lawyer or deleted during the run")
+                    continue
+                counts[basis.relevancy_label] += 1
+                counts["duplicates"] += 1
+                yield _line(
+                    **base,
+                    label=basis.relevancy_label,
+                    confidence=basis.relevancy_score,
+                    issues=basis.relevancy_issues or [],
+                    evidence=basis.relevancy_evidence or [],
+                    reasoning=basis.relevancy_reasoning,
+                    duplicate_of=str(basis.id),
+                )
+
+        for target, basis_id in plan.copy_now.items():
+            async for line in copies([target], basis_id):
+                yield line
+
+        signals = await gather_signals(session, plan.review, run.rubric)
+        # Likeliest-relevant first; ties keep upload order (sort is stable).
+        queue = sorted(plan.review, key=lambda d: signals[d].priority, reverse=True)
+
+        async def review(doc_id: uuid.UUID, windows: list[str]):
             decision = await review_document(
                 system_prompt=run.system_prompt,
-                title=title,
+                title=titles.get(doc_id, ""),
                 windows=windows,
                 issue_order=run.issue_order,
                 semaphore=semaphore,
                 hints=signals[doc_id].hints(),
             )
-            return doc_id, title, len(windows), decision
+            return doc_id, len(windows), decision
 
-        for start in range(0, len(doc_ids), _PAGE_SIZE):
-            page = await _load_page(session, doc_ids[start:start + _PAGE_SIZE],
-                                    s.relevance_window_tokens)
-            tasks = [asyncio.create_task(review(*doc)) for doc in page]
+        for start in range(0, len(queue), _PAGE_SIZE):
+            page = queue[start:start + _PAGE_SIZE]
+            windows = await _load_windows(session, page, s.relevance_window_tokens)
+            tasks = [asyncio.create_task(review(d, windows[d])) for d in page if d in titles]
             try:
                 for next_done in asyncio.as_completed(tasks):
-                    doc_id, title, parts, decision = await next_done
-                    base = {"type": "doc", "document_id": str(doc_id), "title": title}
+                    doc_id, parts, decision = await next_done
+                    base = {"type": "doc", "document_id": str(doc_id), "title": titles[doc_id]}
+                    duplicates = plan.copy_after.get(doc_id, [])
                     if decision.error:
                         # Nothing was read, so nothing is recorded; the next
-                        # "pending" run picks the document up again.
-                        counts["failed"] += 1
+                        # "pending" run picks the document (and copies) up again.
+                        counts["failed"] += 1 + len(duplicates)
                         yield _line(**base, error=decision.error)
+                        for dup in duplicates:
+                            yield _line(type="doc", document_id=str(dup), title=titles.get(dup),
+                                        error="its exact duplicate could not be reviewed")
                         continue
                     if not await _save(session, run, doc_id, decision, parts, signals[doc_id]):
                         counts["skipped"] += 1
                         yield _line(**base, skipped="decided by a lawyer or deleted during the run")
-                        continue
-                    counts[decision.label] += 1
-                    yield _line(
-                        **base,
-                        label=decision.label,
-                        confidence=decision.confidence,
-                        issues=decision.issues,
-                        evidence=[e.as_dict() for e in decision.evidence],
-                        reasoning=decision.reasoning,
-                        parts=parts,
-                        signals=signals[doc_id].as_dict(),
-                    )
+                    else:
+                        counts[decision.label] += 1
+                        yield _line(
+                            **base,
+                            label=decision.label,
+                            confidence=decision.confidence,
+                            issues=decision.issues,
+                            evidence=[e.as_dict() for e in decision.evidence],
+                            reasoning=decision.reasoning,
+                            parts=parts,
+                            signals=signals[doc_id].as_dict(),
+                        )
+                    # The copies follow whatever the document now says, even
+                    # if a lawyer decided it mid-run.
+                    async for line in copies(duplicates, doc_id):
+                        yield line
             finally:
                 # On client disconnect, stop paying for reviews nobody will see.
                 for t in tasks:

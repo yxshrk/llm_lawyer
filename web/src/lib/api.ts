@@ -101,8 +101,12 @@ export interface CaseDocument {
   relevancy_reasoning?: string | null;
   relevancy_issues?: string[];
   relevancy_evidence?: RelevanceEvidence[];
-  relevancy_source?: "ai" | "lawyer" | null;
+  /** duplicate: copied from an exact duplicate (relevancy_basis_id). */
+  relevancy_source?: "ai" | "lawyer" | "duplicate" | null;
   relevancy_signals?: RelevanceSignals | null;
+  relevancy_basis_id?: string | null;
+  /** Not relevant on its own, but produced with a relevant family member. */
+  relevancy_family_relevant?: boolean;
   /** An AI decision made under an older rubric version. */
   relevancy_stale?: boolean;
   created_at: string | null;
@@ -321,7 +325,7 @@ export type StreamEvent =
 // Two pipelines emit a "challenge" event with different payloads, so each
 // stream gets its own union and `ev.type === "challenge"` narrows correctly.
 export type RelevanceStreamEvent =
-  | { type: "started"; total: number; skipped: number; rubric_version: number }
+  | { type: "started"; total: number; skipped: number; duplicates: number; rubric_version: number }
   | {
       type: "doc";
       document_id: string;
@@ -333,6 +337,8 @@ export type RelevanceStreamEvent =
       reasoning?: string;
       parts?: number;
       signals?: RelevanceSignals;
+      /** Decision copied from this exact duplicate; not read separately. */
+      duplicate_of?: string;
       /** Set when the document could not be reviewed; nothing was recorded. */
       error?: string;
       /** Set when a lawyer decided (or deleted) the document mid-run. */
@@ -346,6 +352,7 @@ export type RelevanceStreamEvent =
       irrelevant?: number;
       failed?: number;
       skipped?: number;
+      duplicates?: number;
     };
 
 export type QaStreamEvent = StreamEvent | { type: "challenge"; challenge: RedactionChallenge };
@@ -445,11 +452,17 @@ export const api = {
     return request<CaseDocument[]>(`/cases/${caseId}/documents${qs}`);
   },
   getDocument: (id: UUID) => request<Document>(`/documents/${id}`),
-  uploadDocumentWithType: async (file: File, caseId: UUID | null, productionType: "own" | "opposing") => {
+  uploadDocumentWithType: async (
+    file: File,
+    caseId: UUID | null,
+    productionType: "own" | "opposing",
+    emailId?: UUID,
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
     if (caseId) fd.append("case_id", caseId);
     fd.append("production_type", productionType);
+    if (emailId) fd.append("email_id", emailId); // attach to this email's family
     return request<Document>("/documents", { method: "POST", body: fd });
   },
 

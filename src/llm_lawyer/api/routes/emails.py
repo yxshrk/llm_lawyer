@@ -104,9 +104,13 @@ async def list_emails(
     # Single follow-up query groups attachments by email_id — replaces the
     # N+1 loop that was blowing page-load latency to several seconds.
     email_ids = [e.id for e in rows]
+    # The email's own body is materialised as a Document too; it is the
+    # parent of the family, not an attachment.
     atts_rows = (
         await session.execute(
-            select(Document).where(Document.email_id.in_(email_ids))
+            select(Document).where(
+                Document.email_id.in_(email_ids), Document.source_type != "email"
+            )
         )
     ).scalars().all()
     atts_by_email: dict[uuid.UUID, list[Document]] = {}

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
 from llm_lawyer.db.models import Case, RelevanceRubric
+from llm_lawyer.db.relevance import latest_rubric
 from llm_lawyer.db.session import SessionDep
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
@@ -44,17 +45,6 @@ class RubricOut(BaseModel):
             created_at=row.created_at,
             rubric=Rubric.model_validate(row.content),
         )
-
-
-async def latest_rubric(session: AsyncSession, case_id: uuid.UUID) -> RelevanceRubric | None:
-    return (
-        await session.execute(
-            select(RelevanceRubric)
-            .where(RelevanceRubric.case_id == case_id)
-            .order_by(RelevanceRubric.version.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
 
 
 async def _require_case(session: AsyncSession, case_id: uuid.UUID) -> None:

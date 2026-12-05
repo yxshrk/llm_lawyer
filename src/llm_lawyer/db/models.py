@@ -171,10 +171,15 @@ class Document(Base):
     relevancy_reasoning: Mapped[str | None] = mapped_column(Text)
     relevancy_issues: Mapped[list | None] = mapped_column(JSONB)  # rubric issue ids
     relevancy_evidence: Mapped[list | None] = mapped_column(JSONB)  # [{quote, issue}], verified
-    relevancy_source: Mapped[str | None] = mapped_column(String(16))  # who decided: ai | lawyer
+    # Who decided: ai | lawyer | duplicate (copied from an exact duplicate).
+    relevancy_source: Mapped[str | None] = mapped_column(String(16))
     relevancy_signals: Mapped[dict | None] = mapped_column(JSONB)  # rag/signals.py, for ordering
     relevancy_rubric_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("relevance_rubrics.id", ondelete="SET NULL")
+    )
+    # For source "duplicate": the exact duplicate whose decision this copies.
+    relevancy_basis_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="SET NULL")
     )
     relevancy_classified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)

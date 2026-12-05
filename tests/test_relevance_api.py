@@ -183,10 +183,13 @@ def review_by_content(messages: list[dict]) -> str:
                        "reasoning": "Unexplained 'package'.", "confidence": 0.4})
 
 
-async def _doc(case_id: str, title: str, *chunks: str, production_type: str = "own") -> str:
+async def _doc(case_id: str, title: str, *chunks: str, production_type: str = "own",
+               sha256: str | None = None, email_id: str | None = None,
+               source_type: str = "email") -> str:
     async with new_session() as s:
-        doc = Document(case_id=uuid.UUID(case_id), title=title, source_type="email",
-                       storage_path=f"email/{uuid.uuid4()}", production_type=production_type)
+        doc = Document(case_id=uuid.UUID(case_id), title=title, source_type=source_type,
+                       storage_path=f"email/{uuid.uuid4()}", production_type=production_type,
+                       sha256=sha256, email_id=uuid.UUID(email_id) if email_id else None)
         s.add(doc)
         await s.flush()
         for i, text in enumerate(chunks):
@@ -224,7 +227,8 @@ async def test_every_own_document_is_decided_on_its_content(api, llm, case_id):
     llm.reply = review_by_content
 
     events = await _review(api, case_id)
-    assert events[0] == {"type": "started", "total": 3, "skipped": 0, "rubric_version": 1}
+    assert events[0] == {"type": "started", "total": 3, "skipped": 0, "duplicates": 0,
+                         "rubric_version": 1}
     assert events[-1] == {"type": "done", "total": 3, "relevant": 1, "irrelevant": 1,
                           "uncertain": 1}
     docs = _docs(events)
@@ -408,3 +412,113 @@ async def test_review_goes_ahead_without_embeddings(api, llm, case_id, monkeypat
     llm.reply = review_by_content
     [doc] = _docs(await _review(api, case_id)).values()
     assert doc["label"] == "relevant" and doc["signals"]["issue_similarity"] == {}
+
+
+# --------------------------------------------------------------------------
+# Exact duplicates and email families
+# --------------------------------------------------------------------------
+def _reviews(llm) -> list[str]:
+    return [m[-1]["content"] for m in llm.calls if "first-pass" in m[0]["content"]]
+
+
+async def test_exact_duplicates_are_read_once(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    first = await _doc(case_id, "belford copy", TRANSFER, sha256="a" * 64)
+    await _doc(case_id, "wallace copy", TRANSFER, sha256="a" * 64)
+    await _doc(case_id, "vacation", VACATION, sha256="b" * 64)
+    llm.reply = review_by_content
+
+    events = await _review(api, case_id)
+    assert events[0]["duplicates"] == 1
+    assert len(_reviews(llm)) == 2  # the second copy is never read
+    docs = _docs(events)
+    assert docs["wallace copy"]["label"] == "relevant"
+    assert docs["wallace copy"]["duplicate_of"] == first
+    assert docs["wallace copy"]["evidence"] == docs["belford copy"]["evidence"]
+    assert events[-1]["duplicates"] == 1 and events[-1]["relevant"] == 2
+
+    listed = await _listed(api, case_id)
+    assert listed["wallace copy"]["relevancy_source"] == "duplicate"
+    assert listed["wallace copy"]["relevancy_basis_id"] == first
+
+
+async def test_a_new_copy_inherits_an_existing_decision_without_review(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    lawyer = await _doc(case_id, "original", TRANSFER, sha256="c" * 64)
+    async with new_session() as s:  # a lawyer has decided the original
+        doc = await s.get(Document, uuid.UUID(lawyer))
+        doc.relevancy_label, doc.relevancy_source = "irrelevant", "lawyer"
+        doc.relevancy_reasoning = "Reviewed: personal matter."
+        await s.commit()
+    await _doc(case_id, "later copy", TRANSFER, sha256="c" * 64)
+    llm.reply = review_by_content
+
+    events = await _review(api, case_id)
+    assert _reviews(llm) == []
+    copy = _docs(events)["later copy"]
+    assert copy["label"] == "irrelevant" and copy["duplicate_of"] == lawyer
+    assert copy["reasoning"] == "Reviewed: personal matter."
+
+
+async def test_copies_of_a_failed_review_stay_undecided(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    await _doc(case_id, "one", TRANSFER, sha256="d" * 64)
+    await _doc(case_id, "two", TRANSFER, sha256="d" * 64)
+
+    def down(messages):
+        raise RuntimeError("all providers down")
+
+    llm.reply = down
+    events = await _review(api, case_id)
+    assert {e["title"]: bool(e.get("error")) for e in events if e["type"] == "doc"} == {
+        "one": True, "two": True}
+    assert events[-1]["failed"] == 2
+    assert all(d["relevancy_label"] is None for d in (await _listed(api, case_id)).values())
+
+
+async def test_attachments_join_their_email_family(api, llm, case_id):
+    """Uploading with email_id makes a family; a relevant member makes the
+    whole family go to production, and it follows later decision changes."""
+    email = (await api.post(f"/cases/{case_id}/emails", json={
+        "from_addr": "ebelford@ellingson.com", "subject": "See attached",
+        "body": TRANSFER})).json()
+    other_case = (await api.post("/cases", json={"name": "other"})).json()["id"]
+    try:
+        bad = await api.post("/documents", files={"file": ("a.pdf", b"%PDF-1.4", "application/pdf")},
+                             data={"case_id": other_case, "email_id": email["id"]})
+        assert bad.status_code == 422
+        side = await api.post("/documents", files={"file": ("a.pdf", b"%PDF-1.4", "application/pdf")},
+                              data={"case_id": case_id, "email_id": email["id"],
+                                    "production_type": "opposing"})
+        assert side.status_code == 422
+    finally:
+        async with new_session() as s:
+            await s.delete(await s.get(Case, uuid.UUID(other_case)))
+            await s.commit()
+
+    attachment = await _doc(case_id, "budget.xlsx", "Q3 budget table.",
+                            email_id=email["id"], source_type="pdf")
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    contextualizer = llm.reply
+    llm.reply = lambda m: (
+        review_by_content(m) if "Da Vinci" in m[-1]["content"]
+        else json.dumps({"label": "irrelevant", "reasoning": "A budget table."})
+        if "first-pass" in m[0]["content"] else contextualizer(m)
+    )
+    await _review(api, case_id)
+
+    listed = await _listed(api, case_id)
+    att = listed["budget.xlsx"]
+    assert att["relevancy_label"] == "irrelevant"  # its own decision is kept…
+    assert att["relevancy_family_relevant"] is True  # …but it goes out with its family
+    parent = next(d for t, d in listed.items() if t.startswith("See attached"))
+    assert parent["relevancy_family_relevant"] is False  # relevant on its own
+
+    emails = (await api.get(f"/cases/{case_id}/emails")).json()
+    assert [a["id"] for a in emails[0]["attachments"]] == [attachment]  # body isn't an attachment
+
+    async with new_session() as s:  # the parent is overturned: the family no longer goes out
+        doc = await s.get(Document, uuid.UUID(parent["id"]))
+        doc.relevancy_label, doc.relevancy_source = "irrelevant", "lawyer"
+        await s.commit()
+    assert (await _listed(api, case_id))["budget.xlsx"]["relevancy_family_relevant"] is False

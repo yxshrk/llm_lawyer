@@ -231,3 +231,25 @@ async def _run_flow(api, cid: str) -> None:
     audit_rows = (await api.get(f"/cases/{cid}/audit")).json()
     assert audit_rows[0]["action"] == "document_deleted"
     assert any(r["action"] == "redaction_accepted" for r in audit_rows)
+
+
+async def test_upload_can_attach_a_file_to_an_email(api):
+    cid = (await api.post("/cases", json={"name": "Attachments"})).json()["id"]
+    try:
+        email = (await api.post(f"/cases/{cid}/emails", json={
+            "from_addr": "ciso@acme.test", "subject": "Report attached", "body": "See attached."
+        })).json()
+        up = await api.post(
+            "/documents",
+            files={"file": ("report.docx", _docx_bytes(),
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"case_id": cid, "email_id": email["id"]},
+        )
+        assert up.status_code == 200, up.text
+        assert up.json()["email_id"] == email["id"]
+        [listed] = (await api.get(f"/cases/{cid}/emails")).json()
+        assert [a["title"] for a in listed["attachments"]] == ["report.docx"]
+    finally:
+        async with new_session() as s:
+            await s.delete(await s.get(Case, uuid.UUID(cid)))
+            await s.commit()

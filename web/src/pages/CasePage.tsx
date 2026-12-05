@@ -280,13 +280,15 @@ function DocRow({
   d,
   i,
   caseId,
+  basisTitle,
 }: {
   d: CaseDocument;
   i: number;
   caseId: string;
+  basisTitle?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const hasReason = !!d.relevancy_reasoning;
+  const hasReason = !!d.relevancy_reasoning || !!d.relevancy_family_relevant;
   const del = async () => {
     if (!confirm(`Delete "${d.title}"? This also deletes its chunks, redactions, and challenges.`)) return;
     await fetch(`${(import.meta.env.VITE_API_URL ?? "http://localhost:8000")}/documents/${d.id}`, {
@@ -346,7 +348,11 @@ function DocRow({
           <td colSpan={7} className="px-4 pb-3 bg-stone-50">
             <div className="text-xs border-l-4 border-accent bg-white rounded p-3 text-stone-700">
               <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
-                {d.relevancy_source === "lawyer" ? "Lawyer decision" : "AI reviewer"}
+                {d.relevancy_source === "lawyer"
+                  ? "Lawyer decision"
+                  : d.relevancy_source === "duplicate"
+                  ? `Copied from exact duplicate${basisTitle ? ` “${basisTitle}”` : ""}`
+                  : "AI reviewer"}
                 {d.relevancy_score != null && <> · {Math.round(d.relevancy_score * 100)}% confident</>}
               </div>
               {d.relevancy_reasoning}
@@ -363,6 +369,11 @@ function DocRow({
                 </ul>
               )}
               <SignalsLine s={d.relevancy_signals} />
+              {d.relevancy_family_relevant && (
+                <div className="mt-2 text-[11px] text-emerald-800">
+                  Produced with its email family: another member of the family is relevant.
+                </div>
+              )}
             </div>
           </td>
         </tr>
@@ -416,6 +427,19 @@ function RelevancyBadge({ d }: { d: CaseDocument }) {
           {id}
         </span>
       ))}
+      {d.relevancy_family_relevant && (
+        <span
+          className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-50 text-emerald-800 border border-emerald-200"
+          title="Produced with its email family: another member is relevant"
+        >
+          + family
+        </span>
+      )}
+      {d.relevancy_source === "duplicate" && (
+        <span className="text-[10px] text-muted" title="Decision copied from an exact duplicate">
+          · duplicate
+        </span>
+      )}
       {d.relevancy_stale && (
         <span className="text-[10px] text-amber-700" title="Decided under an older rubric version">
           · outdated
@@ -645,7 +669,13 @@ function DocumentsTable({
             </thead>
             <tbody className="divide-y divide-line">
               {docs.map((d, i) => (
-                <DocRow key={d.id} d={d} i={i} caseId={caseId} />
+                <DocRow
+                  key={d.id}
+                  d={d}
+                  i={i}
+                  caseId={caseId}
+                  basisTitle={docs.find((x) => x.id === d.relevancy_basis_id)?.title}
+                />
               ))}
             </tbody>
           </table>
@@ -819,6 +849,7 @@ function EmailsTable({
           email={active}
           caseId={caseId}
           onClose={() => setActive(null)}
+          onChanged={onChanged}
         />
       )}
     </div>

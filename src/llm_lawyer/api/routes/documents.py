@@ -126,10 +126,19 @@ async def upload_document(
     file: Annotated[UploadFile, File(...)],
     case_id: Annotated[uuid.UUID | None, Form()] = None,
     production_type: Annotated[Literal["own", "opposing"], Form()] = "own",
+    email_id: Annotated[uuid.UUID | None, Form(description="Attach to this email (its family)")] = None,
 ) -> DocumentOut:
     data = await file.read()
     if not data:
         raise HTTPException(400, "Empty file")
+    if email_id is not None:
+        # An attachment joins its email's family, so it must share the
+        # email's matter and production side.
+        parent = await session.get(Email, email_id)
+        if parent is None or case_id is None or parent.case_id != case_id:
+            raise HTTPException(422, "email_id must be an email in the same case")
+        if parent.production_type != production_type:
+            raise HTTPException(422, "An attachment must have its email's production_type")
 
     source_type, mime = _detect_type(file.content_type, file.filename or "")
     sha = hashlib.sha256(data).hexdigest()
@@ -164,6 +173,7 @@ async def upload_document(
     doc = Document(
         id=doc_id,
         case_id=case_id,
+        email_id=email_id,
         title=filename,
         author=author,
         source_type=source_type,
@@ -188,6 +198,7 @@ async def upload_document(
                 "sha256": sha,
                 "production_type": production_type,
                 "embedding_model": prepared.embeddings.model,
+                "email_id": str(email_id) if email_id else None,
             },
         )
         await session.commit()
