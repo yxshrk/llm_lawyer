@@ -203,6 +203,7 @@ async def list_case_documents(
             "relevancy_issues": d.relevancy_issues or [],
             "relevancy_evidence": d.relevancy_evidence or [],
             "relevancy_source": d.relevancy_source,
+            "relevancy_signals": d.relevancy_signals,
             # An AI decision made under an older rubric version (or none).
             "relevancy_stale": (
                 d.relevancy_source == "ai"

@@ -172,6 +172,7 @@ class Document(Base):
     relevancy_issues: Mapped[list | None] = mapped_column(JSONB)  # rubric issue ids
     relevancy_evidence: Mapped[list | None] = mapped_column(JSONB)  # [{quote, issue}], verified
     relevancy_source: Mapped[str | None] = mapped_column(String(16))  # who decided: ai | lawyer
+    relevancy_signals: Mapped[dict | None] = mapped_column(JSONB)  # rag/signals.py, for ordering
     relevancy_rubric_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("relevance_rubrics.id", ondelete="SET NULL")
     )

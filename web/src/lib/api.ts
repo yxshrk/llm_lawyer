@@ -77,6 +77,16 @@ export interface RelevanceEvidence {
   issue: string | null;
 }
 
+/** Search signals used to order the review queue; never decide a label. */
+export interface RelevanceSignals {
+  issue_similarity: Record<string, number>;
+  terms: string[];
+  people: string[];
+  sent_at: string | null;
+  in_date_range: boolean | null;
+  priority: number;
+}
+
 export interface CaseDocument {
   id: UUID;
   title: string;
@@ -92,6 +102,7 @@ export interface CaseDocument {
   relevancy_issues?: string[];
   relevancy_evidence?: RelevanceEvidence[];
   relevancy_source?: "ai" | "lawyer" | null;
+  relevancy_signals?: RelevanceSignals | null;
   /** An AI decision made under an older rubric version. */
   relevancy_stale?: boolean;
   created_at: string | null;
@@ -321,6 +332,7 @@ export type RelevanceStreamEvent =
       evidence?: RelevanceEvidence[];
       reasoning?: string;
       parts?: number;
+      signals?: RelevanceSignals;
       /** Set when the document could not be reviewed; nothing was recorded. */
       error?: string;
       /** Set when a lawyer decided (or deleted) the document mid-run. */

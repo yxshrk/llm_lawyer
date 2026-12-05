@@ -128,6 +128,12 @@ async def embed_documents(texts: list[str], *, model: str | None = None) -> Embe
     return await asyncio.to_thread(_embed_sync, texts, "document", model)
 
 
+async def embed_queries(texts: list[str], *, model: str | None = None) -> Embeddings:
+    """Batch-embed search queries (Voyage embeds queries and documents
+    asymmetrically). Pass ``model`` to match the chunks being searched."""
+    return await asyncio.to_thread(_embed_sync, texts, "query", model)
+
+
 async def embed_query(text: str, *, model: str | None = None) -> tuple[list[float], str]:
     """Embed a query. Pass ``model`` to match the chunks being searched."""
     res = await asyncio.to_thread(_embed_sync, [text], "query", model)

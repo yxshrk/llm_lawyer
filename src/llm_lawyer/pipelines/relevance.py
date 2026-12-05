@@ -243,13 +243,17 @@ def document_windows(
     return [join_chunks([c.text for c in group]) for group in pack_batches(chunks, max_tokens)]
 
 
-def format_document(title: str, text: str, *, part: int, parts: int, tag: str | None = None) -> str:
+def format_document(
+    title: str, text: str, *, part: int, parts: int, hints: str = "", tag: str | None = None
+) -> str:
     """Wrap the document in a tag the document itself can't predict, so its
-    text can't close the wrapper and pose as instructions."""
+    text can't close the wrapper and pose as instructions. ``hints`` are
+    search facts built from the rubric (never from document text)."""
     tag = tag or f"document_{secrets.token_hex(6)}"
     where = f' part="{part} of {parts}"' if parts > 1 else ""
     safe_title = title.replace('"', "'").replace("<", "‹").replace(">", "›")
-    return f'<{tag} title="{safe_title}"{where}>\n{text}\n</{tag}>'
+    wrapped = f'<{tag} title="{safe_title}"{where}>\n{text}\n</{tag}>'
+    return f"{wrapped}\n\n<search_hints>\n{hints}\n</search_hints>" if hints else wrapped
 
 
 async def review_document(
@@ -259,11 +263,12 @@ async def review_document(
     windows: Sequence[str],
     issue_order: Sequence[str],
     semaphore: asyncio.Semaphore,
+    hints: str = "",
 ) -> Decision:
     """Review every window (concurrently, bounded by ``semaphore``) and combine."""
 
     async def one(i: int, text: str) -> Decision:
-        user = format_document(title, text, part=i + 1, parts=len(windows))
+        user = format_document(title, text, part=i + 1, parts=len(windows), hints=hints)
         try:
             async with semaphore:
                 result = await llm_client.chat_completion(

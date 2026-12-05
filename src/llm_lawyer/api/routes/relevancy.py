@@ -5,8 +5,12 @@
 Every own-production document is reviewed against the case's saved rubric by
 :mod:`llm_lawyer.pipelines.relevance`: the whole document is read, and the
 decision comes back with the rubric issues it bears on and verified quotes.
-Documents are reviewed concurrently (bounded by ``llm_max_concurrency``) and
-streamed back as NDJSON in the order they finish.
+
+Before review, cheap search signals (:mod:`llm_lawyer.rag.signals`) put the
+likeliest-relevant documents at the front of the queue and give the reviewer
+factual hints. They never decide a label. Documents are reviewed
+concurrently (bounded by ``llm_max_concurrency``) and streamed back as NDJSON
+in the order they finish.
 
 * ``pending`` (default) reviews documents never reviewed, or reviewed under
   an older rubric version.
@@ -44,6 +48,7 @@ from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
 from llm_lawyer.pipelines.relevance import Decision, document_windows, review_document
 from llm_lawyer.pipelines.rubric import Rubric, render_rubric
+from llm_lawyer.rag.signals import Signals, gather_signals
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["relevancy"])
@@ -59,8 +64,12 @@ class _Run:
     case_id: uuid.UUID
     rubric_id: uuid.UUID
     rubric_version: int
-    issue_order: list[str]
+    rubric: Rubric
     system_prompt: str
+
+    @property
+    def issue_order(self) -> list[str]:
+        return [i.id for i in self.rubric.issues]
 
 
 def _line(**event: Any) -> str:
@@ -108,7 +117,12 @@ async def _load_page(
 
 
 async def _save(
-    session: AsyncSession, run: _Run, doc_id: uuid.UUID, decision: Decision, parts: int
+    session: AsyncSession,
+    run: _Run,
+    doc_id: uuid.UUID,
+    decision: Decision,
+    parts: int,
+    signals: Signals | None = None,
 ) -> bool:
     """Persist an AI decision unless, since the page was loaded, a lawyer has
     decided the document or it has been deleted."""
@@ -122,6 +136,7 @@ async def _save(
             relevancy_issues=decision.issues,
             relevancy_evidence=[e.as_dict() for e in decision.evidence],
             relevancy_source="ai",
+            relevancy_signals=signals.as_dict() if signals else None,
             relevancy_rubric_id=run.rubric_id,
             relevancy_classified_at=datetime.now(UTC),
         )
@@ -158,17 +173,22 @@ async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIte
     yield _line(type="started", total=len(doc_ids), skipped=skipped,
                 rubric_version=run.rubric_version)
 
-    async def review(doc_id: uuid.UUID, title: str, windows: list[str]):
-        decision = await review_document(
-            system_prompt=run.system_prompt,
-            title=title,
-            windows=windows,
-            issue_order=run.issue_order,
-            semaphore=semaphore,
-        )
-        return doc_id, title, len(windows), decision
-
     async with new_session() as session:
+        signals = await gather_signals(session, doc_ids, run.rubric)
+        # Likeliest-relevant first; ties keep upload order (sort is stable).
+        doc_ids = sorted(doc_ids, key=lambda d: signals[d].priority, reverse=True)
+
+        async def review(doc_id: uuid.UUID, title: str, windows: list[str]):
+            decision = await review_document(
+                system_prompt=run.system_prompt,
+                title=title,
+                windows=windows,
+                issue_order=run.issue_order,
+                semaphore=semaphore,
+                hints=signals[doc_id].hints(),
+            )
+            return doc_id, title, len(windows), decision
+
         for start in range(0, len(doc_ids), _PAGE_SIZE):
             page = await _load_page(session, doc_ids[start:start + _PAGE_SIZE],
                                     s.relevance_window_tokens)
@@ -183,7 +203,7 @@ async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIte
                         counts["failed"] += 1
                         yield _line(**base, error=decision.error)
                         continue
-                    if not await _save(session, run, doc_id, decision, parts):
+                    if not await _save(session, run, doc_id, decision, parts, signals[doc_id]):
                         counts["skipped"] += 1
                         yield _line(**base, skipped="decided by a lawyer or deleted during the run")
                         continue
@@ -196,6 +216,7 @@ async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIte
                         evidence=[e.as_dict() for e in decision.evidence],
                         reasoning=decision.reasoning,
                         parts=parts,
+                        signals=signals[doc_id].as_dict(),
                     )
             finally:
                 # On client disconnect, stop paying for reviews nobody will see.
@@ -234,7 +255,7 @@ async def stream_relevancy(
         case_id=case_id,
         rubric_id=rubric_row.id,
         rubric_version=rubric_row.version,
-        issue_order=[i.id for i in rubric.issues],
+        rubric=rubric,
         # One system prompt for the whole run: byte-identical across documents,
         # so providers can serve it from the prompt cache after the first call.
         system_prompt=PROMPTS.render(

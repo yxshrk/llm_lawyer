@@ -333,8 +333,78 @@ async def test_lawyer_decisions_are_never_overwritten(api, llm, case_id):
     assert events[0]["total"] == 0 and events[0]["skipped"] == 1
 
     # And if the lawyer decides while a run is in flight, the run backs off.
-    run = relevancy._Run(uuid.UUID(case_id), uuid.uuid4(), 1, ["I1"], "S")
+    from llm_lawyer.pipelines.rubric import Rubric
+
+    run = relevancy._Run(uuid.UUID(case_id), uuid.uuid4(), 1, Rubric.model_validate(RUBRIC), "S")
     async with new_session() as s:
         saved = await relevancy._save(s, run, uuid.UUID(decided), Decision("relevant"), 1)
     assert saved is False
     assert (await _listed(api, case_id))["decided"]["relevancy_label"] == "irrelevant"
+
+
+# --------------------------------------------------------------------------
+# Search signals: queue order and hints
+# --------------------------------------------------------------------------
+async def _email(api, case_id: str, **fields) -> None:
+    r = await api.post(f"/cases/{case_id}/emails", json=fields)
+    assert r.status_code == 200, r.text
+
+
+async def test_signals_order_the_queue_and_hint_the_reviewer(api, llm, case_id, monkeypatch):
+    monkeypatch.setenv("LLM_MAX_CONCURRENCY", "1")  # reviews start in queue order
+    from llm_lawyer.config import get_settings
+
+    get_settings.cache_clear()
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    # Uploaded first, so it would be reviewed first without signals.
+    await _email(api, case_id, from_addr="pro@golfclub.example", subject="Tee times",
+                 body="Saturday tee times are open at the club.",
+                 timestamp="1996-03-02T10:00:00Z")
+    await _email(api, case_id, from_addr="Eugene Belford <ebelford@ellingson.com>",
+                 to_addrs="mwallace@ellingson.com", subject="Friday",
+                 body=TRANSFER, timestamp="1995-10-20T09:30:00Z")
+
+    contextualizer = llm.reply
+
+    def reply(messages):
+        if "first-pass document reviewer" in messages[0]["content"]:
+            return review_by_content(messages)
+        return contextualizer(messages)
+
+    llm.reply = reply
+    await _review(api, case_id)
+
+    reviews = [m[-1]["content"] for m in llm.calls if "first-pass" in m[0]["content"]]
+    assert "Da Vinci" in reviews[0] and "tee times" in reviews[1]
+    assert (
+        "<search_hints>\n"
+        "Case terms found by search: Gibson, Da Vinci\n"
+        "Key people in the header: Eugene Belford (sender)\n"
+        "Sent 1995-10-20, inside the key date range\n"
+        "</search_hints>"
+    ) in reviews[0]
+    assert "Sent 1996-03-02, outside the key date range" in reviews[1]
+
+    listed = {d["title"].split(" · ")[0]: d for d in (await api.get(f"/cases/{case_id}/documents")).json()}
+    hot, cold = listed["Friday"]["relevancy_signals"], listed["Tee times"]["relevancy_signals"]
+    assert hot["terms"] == ["Gibson", "Da Vinci"] and hot["in_date_range"] is True
+    assert set(hot["issue_similarity"]) == {"I1", "I2"}
+    assert hot["issue_similarity"]["I1"] > cold["issue_similarity"]["I1"]
+    assert hot["priority"] > cold["priority"]
+
+
+async def test_review_goes_ahead_without_embeddings(api, llm, case_id, monkeypatch):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    await _doc(case_id, "transfer", TRANSFER)
+    async with new_session() as s:  # give the chunk a vector so similarity is attempted
+        await s.execute(Chunk.__table__.update().values(
+            embedding=_bow_vector(TRANSFER), embedding_model="voyage-law-2"))
+        await s.commit()
+
+    def down(texts, input_type):
+        raise RuntimeError("voyage down")
+
+    monkeypatch.setattr(embeddings, "_embed_voyage", down)
+    llm.reply = review_by_content
+    [doc] = _docs(await _review(api, case_id)).values()
+    assert doc["label"] == "relevant" and doc["signals"]["issue_similarity"] == {}

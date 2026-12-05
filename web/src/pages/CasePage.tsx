@@ -8,6 +8,7 @@ import {
   type ConsolidatedAggregate,
   type Email,
   type Memory,
+  type RelevanceSignals,
 } from "../lib/api";
 import { cn, errorMessage } from "../lib/utils";
 import { EmailModal } from "../components/EmailModal";
@@ -136,6 +137,7 @@ export default function CasePage() {
                     relevancy_reasoning: ev.reasoning,
                     relevancy_issues: ev.issues,
                     relevancy_evidence: ev.evidence,
+                    relevancy_signals: ev.signals,
                     relevancy_source: "ai",
                     relevancy_stale: false,
                   }
@@ -360,11 +362,30 @@ function DocRow({
                   ))}
                 </ul>
               )}
+              <SignalsLine s={d.relevancy_signals} />
             </div>
           </td>
         </tr>
       )}
     </>
+  );
+}
+
+function SignalsLine({ s }: { s?: RelevanceSignals | null }) {
+  if (!s) return null;
+  const parts = [
+    ...(s.terms.length ? [`terms: ${s.terms.join(", ")}`] : []),
+    ...s.people,
+    ...(s.in_date_range === null ? [] : [s.in_date_range ? "in date range" : "outside date range"]),
+  ];
+  if (!parts.length) return null;
+  return (
+    <div
+      className="mt-2 text-[10px] text-muted"
+      title="Found by search before review. Used to order the queue and as hints, never to decide."
+    >
+      Search signals: {parts.join(" · ")}
+    </div>
   );
 }
 
