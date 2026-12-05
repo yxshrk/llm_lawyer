@@ -81,6 +81,23 @@ def score_relevancy(
         Check("relevancy", "accuracy", acc >= 0.85, "normal",
               f"{correct}/{total} = {acc:.0%} (threshold 85%)")
     )
+
+    # The trade-off in two numbers: how many relevant documents survive to
+    # review, and how much the reviewer hands back to a lawyer. Sending
+    # everything to "needs review" would keep recall at 100% and be useless.
+    relevant = [predicted.get(e["file"]) for e in gt if e["expected"] == "relevant"]
+    kept = sum(p in ("relevant", "uncertain") for p in relevant)
+    recall = kept / len(relevant) if relevant else 1.0
+    checks.append(
+        Check("relevancy", "recall (relevant kept for review)", recall == 1.0, "soft",
+              f"{kept}/{len(relevant)} = {recall:.0%}")
+    )
+    deferred = sum(predicted.get(e["file"]) == "uncertain" for e in gt)
+    share = deferred / len(gt) if gt else 0.0
+    checks.append(
+        Check("relevancy", "needs-review share", share <= 0.3, "soft",
+              f"{deferred}/{len(gt)} = {share:.0%} sent to a lawyer (target ≤30%)")
+    )
     return checks
 
 

@@ -109,6 +109,32 @@ class RelevanceRubric(Base):
     )
 
 
+class RelevanceSample(Base):
+    """A simple random sample of one AI relevance pile, drawn for a lawyer to
+    check. Lawyer decisions on its documents estimate precision (from the
+    relevant pile) or elusion (from the not-relevant pile)."""
+    __tablename__ = "relevance_samples"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    case_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("cases.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    stratum: Mapped[str] = mapped_column(String(16), nullable=False)  # the AI label sampled
+    population: Mapped[int] = mapped_column(Integer, nullable=False)
+    document_ids: Mapped[list] = mapped_column(JSONB, nullable=False)
+    rubric_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("relevance_rubrics.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class Email(Base):
     __tablename__ = "emails"
 
@@ -173,6 +199,9 @@ class Document(Base):
     relevancy_evidence: Mapped[list | None] = mapped_column(JSONB)  # [{quote, issue}], verified
     # Who decided: ai | lawyer | duplicate (copied from an exact duplicate).
     relevancy_source: Mapped[str | None] = mapped_column(String(16))
+    # What the AI said, kept when a lawyer decides: the basis for measuring
+    # the review (pipelines/metrics.py) and for the prompt's precedents.
+    relevancy_ai_label: Mapped[str | None] = mapped_column(String(32))
     relevancy_signals: Mapped[dict | None] = mapped_column(JSONB)  # rag/signals.py, for ordering
     relevancy_rubric_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("relevance_rubrics.id", ondelete="SET NULL")

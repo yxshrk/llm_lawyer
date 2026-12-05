@@ -285,6 +285,11 @@ its content bears on any issue in the rubric below (a party's claim or defense).
 ### Relevance rubric
 {rubric}
 
+### Lawyer corrections on this case
+Where the lawyer overruled an earlier review, apply the same reasoning to
+similar documents:
+{precedents}
+
 How to decide:
 - "relevant": the content bears on at least one issue, whether it helps or
   hurts our client. One passage is enough. Name the issue ids and quote the

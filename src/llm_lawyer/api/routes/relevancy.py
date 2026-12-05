@@ -51,7 +51,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llm_lawyer import audit
 from llm_lawyer.config import get_settings
 from llm_lawyer.db.models import Case, Chunk, Document
-from llm_lawyer.db.relevance import latest_rubric, uuid_array
+from llm_lawyer.db.relevance import (
+    NOT_LAWYER_DECIDED,
+    latest_rubric,
+    lawyer_precedents,
+    uuid_array,
+)
 from llm_lawyer.db.session import new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
@@ -64,9 +69,6 @@ router = APIRouter(tags=["relevancy"])
 
 # Documents loaded (and their reviews in flight) at a time.
 _PAGE_SIZE = 20
-
-_NOT_LAWYER_DECIDED = or_(Document.relevancy_source.is_(None), Document.relevancy_source != "lawyer")
-
 
 @dataclass(frozen=True)
 class _Run:
@@ -91,7 +93,7 @@ async def _documents_to_review(
     stmt = select(Document.id).where(
         Document.case_id == case_id,
         Document.production_type == "own",
-        _NOT_LAWYER_DECIDED,
+        NOT_LAWYER_DECIDED,
     )
     if mode == "pending":
         stmt = stmt.where(
@@ -197,7 +199,7 @@ async def _save(
     decided the document or it has been deleted."""
     result = await session.execute(
         update(Document)
-        .where(Document.id == doc_id, _NOT_LAWYER_DECIDED)
+        .where(Document.id == doc_id, NOT_LAWYER_DECIDED)
         .values(
             relevancy_label=decision.label,
             relevancy_score=decision.confidence,
@@ -205,6 +207,7 @@ async def _save(
             relevancy_issues=decision.issues,
             relevancy_evidence=[e.as_dict() for e in decision.evidence],
             relevancy_source="ai",
+            relevancy_ai_label=decision.label,
             relevancy_signals=signals.as_dict() if signals else None,
             relevancy_rubric_id=run.rubric_id,
             relevancy_classified_at=datetime.now(UTC),
@@ -254,7 +257,7 @@ async def _copy(
     origin = basis.relevancy_basis_id if basis.relevancy_source == "duplicate" else basis.id
     result = await session.execute(
         update(Document)
-        .where(Document.id == target, _NOT_LAWYER_DECIDED)
+        .where(Document.id == target, NOT_LAWYER_DECIDED)
         .values(
             relevancy_label=basis.relevancy_label,
             relevancy_score=basis.relevancy_score,
@@ -262,6 +265,8 @@ async def _copy(
             relevancy_issues=basis.relevancy_issues,
             relevancy_evidence=basis.relevancy_evidence,
             relevancy_source="duplicate",
+            # A copy of a lawyer's decision was never an AI decision.
+            relevancy_ai_label=basis.relevancy_ai_label if basis.relevancy_source != "lawyer" else None,
             relevancy_basis_id=origin or basis.id,
             relevancy_signals=None,
             relevancy_rubric_id=run.rubric_id,
@@ -408,6 +413,7 @@ async def stream_relevancy(
             )
         ).scalar_one()
         memory = await PROMPTS.load_memory_context(session, case_id)
+        precedents = await lawyer_precedents(session, case_id)
 
     rubric = Rubric.model_validate(rubric_row.content)
     run = _Run(
@@ -418,7 +424,8 @@ async def stream_relevancy(
         # One system prompt for the whole run: byte-identical across documents,
         # so providers can serve it from the prompt cache after the first call.
         system_prompt=PROMPTS.render(
-            PROMPTS.RELEVANCE_REVIEW_SYSTEM, {**memory, "rubric": render_rubric(rubric)}
+            PROMPTS.RELEVANCE_REVIEW_SYSTEM,
+            {**memory, "rubric": render_rubric(rubric), "precedents": precedents},
         ),
     )
     return StreamingResponse(

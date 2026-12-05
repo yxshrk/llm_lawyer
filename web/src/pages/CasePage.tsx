@@ -9,12 +9,15 @@ import {
   type Email,
   type Memory,
   type RelevanceSignals,
+  type RubricIssue,
+  type RubricVersion,
 } from "../lib/api";
 import { cn, errorMessage } from "../lib/utils";
 import { EmailModal } from "../components/EmailModal";
 import { UploadStepper } from "../components/UploadStepper";
 import { Loader } from "../components/Loader";
 import { QaPanel } from "../components/QaPanel";
+import { RelevanceQc } from "../components/RelevanceQc";
 import { RubricEditor } from "../components/RubricEditor";
 import { ActivityConsole, type ActivityEvent } from "../components/ActivityConsole";
 import { useActivityLog } from "../lib/useActivityLog";
@@ -43,6 +46,7 @@ export default function CasePage() {
   const [docs, setDocs] = useState<CaseDocument[]>([]);
   const [emails, setEmails] = useState<Email[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
+  const [rubric, setRubric] = useState<RubricVersion | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadName, setUploadName] = useState<string | undefined>();
   const { make: makeEvent } = useActivityLog();
@@ -57,16 +61,18 @@ export default function CasePage() {
 
   const refresh = async () => {
     if (!caseId) return;
-    const [c, d, e, m] = await Promise.all([
+    const [c, d, e, m, r] = await Promise.all([
       api.getCase(caseId),
       api.listCaseDocuments(caseId),
       api.listEmails(caseId),
       api.listMemories(caseId),
+      api.getRubric(caseId),
     ]);
     setCaseData(c);
     setDocs(d);
     setEmails(e);
     setMemories(m);
+    setRubric(r);
   };
 
   useEffect(() => {
@@ -233,6 +239,7 @@ export default function CasePage() {
           }}
           onChanged={refresh}
           onRunRelevancy={runRelevancy}
+          rubricIssues={rubric?.rubric.issues ?? []}
         />
       )}
       {topTab === "opposing" && (
@@ -281,14 +288,18 @@ function DocRow({
   i,
   caseId,
   basisTitle,
+  decide,
 }: {
   d: CaseDocument;
   i: number;
   caseId: string;
   basisTitle?: string;
+  /** Present on our own production: the lawyer can decide relevance here. */
+  decide?: { issues: RubricIssue[]; onDecided: () => void };
 }) {
   const [expanded, setExpanded] = useState(false);
   const hasReason = !!d.relevancy_reasoning || !!d.relevancy_family_relevant;
+  const canExpand = hasReason || !!decide;
   const del = async () => {
     if (!confirm(`Delete "${d.title}"? This also deletes its chunks, redactions, and challenges.`)) return;
     await fetch(`${(import.meta.env.VITE_API_URL ?? "http://localhost:8000")}/documents/${d.id}`, {
@@ -319,13 +330,13 @@ function DocRow({
         <td className="px-4 py-2 align-top">
           <div className="flex items-center gap-2">
             <RelevancyBadge d={d} />
-            {hasReason && (
+            {canExpand && (
               <button
                 onClick={() => setExpanded((v) => !v)}
                 className="text-[10px] text-accent hover:underline"
-                title={expanded ? "Hide reasoning" : "Show reasoning and quoted evidence"}
+                title={expanded ? "Hide" : "Show reasoning and quoted evidence, and decide"}
               >
-                {expanded ? "− why" : "+ why"}
+                {expanded ? "− hide" : hasReason ? "+ why / decide" : "+ decide"}
               </button>
             )}
           </div>
@@ -343,7 +354,7 @@ function DocRow({
           </button>
         </td>
       </tr>
-      {expanded && hasReason && (
+      {expanded && canExpand && (
         <tr>
           <td colSpan={7} className="px-4 pb-3 bg-stone-50">
             <div className="text-xs border-l-4 border-accent bg-white rounded p-3 text-stone-700">
@@ -374,11 +385,95 @@ function DocRow({
                   Produced with its email family: another member of the family is relevant.
                 </div>
               )}
+              {decide && <LawyerDecision d={d} issues={decide.issues} onDecided={decide.onDecided} />}
             </div>
           </td>
         </tr>
       )}
     </>
+  );
+}
+
+function LawyerDecision({
+  d,
+  issues,
+  onDecided,
+}: {
+  d: CaseDocument;
+  issues: RubricIssue[];
+  onDecided: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [picked, setPicked] = useState<string[]>(d.relevancy_issues ?? []);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const decide = async (label: "relevant" | "irrelevant") => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.decideRelevance(d.id, {
+        label,
+        reason: reason.trim() || undefined,
+        issues: label === "relevant" ? picked : [],
+      });
+      onDecided();
+    } catch (e: unknown) {
+      setError(errorMessage(e, "Could not save the decision"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-3 pt-3 border-t border-line">
+      <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
+        {d.relevancy_source === "lawyer" ? "Change your decision" : "Your decision"}
+      </div>
+      {issues.length > 0 && (
+        <div className="flex flex-wrap gap-1 mb-2">
+          {issues.map((issue) => {
+            const on = picked.includes(issue.id);
+            return (
+              <button
+                key={issue.id}
+                onClick={() => setPicked((p) => (on ? p.filter((x) => x !== issue.id) : [...p, issue.id]))}
+                className={cn(
+                  "px-1.5 py-0.5 text-[10px] rounded border",
+                  on ? "bg-sky-50 text-sky-800 border-sky-300" : "border-line text-muted",
+                )}
+                title={issue.description || issue.title}
+              >
+                {issue.id} · {issue.title}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <input
+        className="w-full border border-line rounded-md px-2 py-1 text-xs"
+        placeholder="Reason (optional). When you overrule the AI, it learns from this on the next run."
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+      />
+      <div className="flex items-center gap-2 mt-2">
+        <button
+          disabled={busy}
+          onClick={() => decide("relevant")}
+          className="px-3 py-1 text-xs rounded-md bg-emerald-600 text-white disabled:opacity-50"
+        >
+          Relevant
+        </button>
+        <button
+          disabled={busy}
+          onClick={() => decide("irrelevant")}
+          className="px-3 py-1 text-xs rounded-md border border-line disabled:opacity-50"
+        >
+          Not relevant
+        </button>
+        {error && <span className="text-rose-700">{error}</span>}
+      </div>
+    </div>
   );
 }
 
@@ -532,6 +627,7 @@ function PipelineTab({
   onUploadClick,
   onChanged,
   onRunRelevancy,
+  rubricIssues = [],
 }: {
   side: ProductionType;
   caseId: string;
@@ -540,6 +636,7 @@ function PipelineTab({
   onUploadClick: () => void;
   onChanged: () => void;
   onRunRelevancy?: (mode: "pending" | "all") => void;
+  rubricIssues?: RubricIssue[];
 }) {
   const [sub, setSub] = useState<PipelineSub>("documents");
   const isOpposing = side === "opposing";
@@ -592,6 +689,8 @@ function PipelineTab({
           side={side}
           onUploadClick={onUploadClick}
           onRunRelevancy={onRunRelevancy}
+          onChanged={onChanged}
+          rubricIssues={rubricIssues}
         />
       ) : (
         <EmailsTable
@@ -611,12 +710,16 @@ function DocumentsTable({
   side,
   onUploadClick,
   onRunRelevancy,
+  onChanged,
+  rubricIssues,
 }: {
   caseId: string;
   docs: CaseDocument[];
   side: ProductionType;
   onUploadClick: () => void;
   onRunRelevancy?: (mode: "pending" | "all") => void;
+  onChanged: () => void;
+  rubricIssues: RubricIssue[];
 }) {
   return (
     <div>
@@ -649,6 +752,7 @@ function DocumentsTable({
           Ingests, chunks, embeds, and labels as <b>{side}</b> production.
         </span>
       </div>
+      {side === "own" && <RelevanceQc caseId={caseId} onChanged={onChanged} refreshKey={docs} />}
       {docs.length === 0 ? (
         <div className="p-8 text-center border border-dashed border-line rounded-lg text-muted">
           No documents yet.
@@ -675,6 +779,7 @@ function DocumentsTable({
                   i={i}
                   caseId={caseId}
                   basisTitle={docs.find((x) => x.id === d.relevancy_basis_id)?.title}
+                  decide={side === "own" ? { issues: rubricIssues, onDecided: onChanged } : undefined}
                 />
               ))}
             </tbody>

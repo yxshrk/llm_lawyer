@@ -19,7 +19,9 @@ def _log(msg: str) -> None:
     print(f"[bench] {msg}", flush=True)
 
 
-async def run_benchmark() -> tuple[list[scorers.Check], dict]:
+async def run_benchmark(only: str | None = None) -> tuple[list[scorers.Check], dict]:
+    """Run every pipeline, or with ``only="relevancy"`` just ingest +
+    relevance review (a cheap way to compare relevance changes)."""
     gt = load_ground_truth()
     items = build_dataset(gt)
     all_checks: list[scorers.Check] = []
@@ -51,6 +53,8 @@ async def run_benchmark() -> tuple[list[scorers.Check], dict]:
             for path, did in doc_by_path.items()
         }
         all_checks += scorers.score_relevancy(gt["relevancy"], predicted)
+        if only == "relevancy":
+            return all_checks, scorers.summarize(all_checks)
 
         # --- our redactions ------------------------------------------------
         body_by_path = {it.rel_path: it.email.body for it in items}

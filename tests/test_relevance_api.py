@@ -522,3 +522,120 @@ async def test_attachments_join_their_email_family(api, llm, case_id):
         doc.relevancy_label, doc.relevancy_source = "irrelevant", "lawyer"
         await s.commit()
     assert (await _listed(api, case_id))["budget.xlsx"]["relevancy_family_relevant"] is False
+
+
+# --------------------------------------------------------------------------
+# Lawyer decisions, samples and metrics
+# --------------------------------------------------------------------------
+async def _ai_reviewed(api, llm, case_id: str, docs: dict[str, str]) -> dict[str, str]:
+    """Create documents and run the AI review; returns title -> id."""
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    ids = {title: await _doc(case_id, title, text) for title, text in docs.items()}
+    llm.reply = review_by_content
+    await _review(api, case_id)
+    return ids
+
+
+async def test_lawyer_decision_keeps_what_the_ai_said(api, llm, case_id):
+    ids = await _ai_reviewed(api, llm, case_id, {"vacation": VACATION})
+    r = await api.patch(f"/documents/{ids['vacation']}/relevancy",
+                        json={"label": "relevant", "issues": ["I1"],
+                              "reason": "The villa was paid from the diverted funds."})
+    assert r.status_code == 200, r.text
+    assert r.json()["ai_label"] == "irrelevant" and r.json()["issues"] == ["I1"]
+
+    doc = (await _listed(api, case_id))["vacation"]
+    assert (doc["relevancy_label"], doc["relevancy_source"]) == ("relevant", "lawyer")
+    assert doc["relevancy_reasoning"] == "The villa was paid from the diverted funds."
+    assert "relevancy_decided" in await _actions(case_id)
+
+    # The AI never re-reviews it…
+    assert (await _review(api, case_id, mode="all"))[0]["total"] == 0
+    # …and the correction becomes a precedent in the reviewer's prompt.
+    await _doc(case_id, "new", TRANSFER)
+    await _review(api, case_id)
+    system = llm.calls[-1][0]["content"]
+    assert ('- "vacation": reviewer said not relevant; lawyer decided relevant. '
+            "Lawyer's reason: The villa was paid from the diverted funds.") in system
+
+
+async def test_confirming_the_ai_keeps_its_quotes(api, llm, case_id):
+    ids = await _ai_reviewed(api, llm, case_id, {"transfer": TRANSFER})
+    r = await api.patch(f"/documents/{ids['transfer']}/relevancy", json={"label": "relevant"})
+    assert r.json()["issues"] == ["I1"]
+    doc = (await _listed(api, case_id))["transfer"]
+    assert doc["relevancy_evidence"] and doc["relevancy_reasoning"] == "Plans moving the diverted funds."
+
+
+async def test_lawyer_decision_validation(api, llm, case_id):
+    ids = await _ai_reviewed(api, llm, case_id, {"transfer": TRANSFER})
+    doj = await _doc(case_id, "doj", TRANSFER, production_type="opposing")
+    url = f"/documents/{ids['transfer']}/relevancy"
+    assert (await api.patch(url, json={"label": "relevant", "issues": ["I9"]})).status_code == 422
+    assert (await api.patch(url, json={"label": "irrelevant", "issues": ["I1"]})).status_code == 422
+    assert (await api.patch(url, json={"label": "uncertain"})).status_code == 422
+    assert (await api.patch(f"/documents/{doj}/relevancy", json={"label": "relevant"})).status_code == 409
+    assert (await api.patch(f"/documents/{uuid.uuid4()}/relevancy",
+                            json={"label": "relevant"})).status_code == 404
+
+
+async def test_lawyer_decision_carries_to_exact_duplicates(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    one = await _doc(case_id, "one", VACATION, sha256="e" * 64)
+    two = await _doc(case_id, "two", VACATION, sha256="e" * 64)
+    llm.reply = review_by_content
+    await _review(api, case_id)
+
+    r = await api.patch(f"/documents/{one}/relevancy", json={"label": "relevant"})
+    assert r.json()["duplicates_updated"] == [two]
+    listed = await _listed(api, case_id)
+    assert listed["two"]["relevancy_label"] == "relevant"
+    assert (listed["two"]["relevancy_source"], listed["two"]["relevancy_basis_id"]) == ("duplicate", one)
+
+
+async def test_samples_and_metrics(api, llm, case_id):
+    docs = {f"transfer {i}": f"{TRANSFER} #{i}" for i in range(4)}
+    docs |= {f"vacation {i}": f"{VACATION} #{i}" for i in range(6)}
+    docs["package"] = AMBIGUOUS
+    ids = await _ai_reviewed(api, llm, case_id, docs)
+
+    empty = await api.get(f"/cases/{case_id}/relevancy/metrics")
+    assert empty.json()["counts"] == {"ai_relevant": 4, "ai_uncertain": 1, "ai_irrelevant": 6,
+                                      "not_reviewed_by_ai": 0, "lawyer_decided": 0}
+    assert empty.json()["recall"] is None
+
+    # A reproducible draw from the not-relevant pile.
+    draw = lambda **kw: api.post(f"/cases/{case_id}/relevancy/samples", json=kw)  # noqa: E731
+    a = (await draw(stratum="irrelevant", size=4, seed=7)).json()
+    b = (await draw(stratum="irrelevant", size=4, seed=7)).json()
+    assert [d["id"] for d in a["documents"]] == [d["id"] for d in b["documents"]]
+    assert a["population"] == 6 and len(a["documents"]) == 4
+    assert all(d["ai_label"] == "irrelevant" for d in a["documents"])
+    assert len((await draw(stratum="relevant", size=50)).json()["documents"]) == 4  # capped
+
+    # The lawyer checks both samples: one miss in the not-relevant pile,
+    # one false positive in the relevant pile; and resolves the uncertain doc.
+    rel_sample = (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()["samples"][0]
+    irr_ids = [d["id"] for d in b["documents"]]
+    for i, doc_id in enumerate(irr_ids):
+        await api.patch(f"/documents/{doc_id}/relevancy",
+                        json={"label": "relevant" if i == 0 else "irrelevant"})
+    for i, d in enumerate(rel_sample["documents"]):
+        await api.patch(f"/documents/{d['id']}/relevancy",
+                        json={"label": "irrelevant" if i == 0 else "relevant"})
+    await api.patch(f"/documents/{ids['package']}/relevancy", json={"label": "relevant"})
+
+    m = (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()
+    assert (m["precision"]["k"], m["precision"]["n"]) == (3, 4)
+    assert (m["elusion"]["k"], m["elusion"]["n"]) == (1, 4)
+    # found = 0.75 * 4 + 1 (from needs-review) = 4; missed = 0.25 * 6 = 1.5
+    assert m["recall"]["value"] == pytest.approx(4 / 5.5)
+    assert m["recall"]["low"] < m["recall"]["value"] < m["recall"]["high"]
+    assert m["agreement"]["decided"] == 9 and m["agreement"]["agreed"] == 6
+    assert {"ai": "uncertain", "lawyer": "relevant", "count": 1} in m["agreement"]["matrix"]
+    assert m["counts"]["ai_relevant"] == 4  # the AI's piles don't move when a lawyer decides
+
+
+async def test_sampling_an_empty_pile_is_a_conflict(api, case_id):
+    r = await api.post(f"/cases/{case_id}/relevancy/samples", json={"stratum": "relevant"})
+    assert r.status_code == 409

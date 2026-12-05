@@ -4,12 +4,17 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import BindParameter, literal, select
+from sqlalchemy import BindParameter, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer.db.models import Document, RelevanceRubric
+
+# A document the AI may (re)decide: anything a lawyer hasn't.
+NOT_LAWYER_DECIDED = or_(
+    Document.relevancy_source.is_(None), Document.relevancy_source != "lawyer"
+)
 
 
 def uuid_array(ids: Sequence[uuid.UUID]) -> BindParameter:
@@ -47,3 +52,31 @@ async def relevant_families(session: AsyncSession, case_id: uuid.UUID) -> set[uu
         .distinct()
     )
     return set(rows.scalars())
+
+
+async def lawyer_precedents(session: AsyncSession, case_id: uuid.UUID, limit: int = 5) -> str:
+    """Recent lawyer decisions that differ from what the AI said, as prompt
+    text. Titles are document metadata (untrusted), so they are flattened and
+    truncated; the reasons are the lawyer's own words."""
+    rows = await session.execute(
+        select(Document.title, Document.relevancy_ai_label, Document.relevancy_label,
+               Document.relevancy_reasoning)
+        .where(
+            Document.case_id == case_id,
+            Document.production_type == "own",
+            Document.relevancy_source == "lawyer",
+            Document.relevancy_ai_label.is_not(None),
+            Document.relevancy_ai_label != Document.relevancy_label,
+        )
+        .order_by(Document.relevancy_classified_at.desc())
+        .limit(limit)
+    )
+    names = {"uncertain": "needs review", "irrelevant": "not relevant", "relevant": "relevant"}
+    lines = []
+    for title, ai_label, label, reason in rows:
+        safe_title = " ".join(title.split())[:120].replace('"', "'")
+        line = f'- "{safe_title}": reviewer said {names[ai_label]}; lawyer decided {names[label]}.'
+        if reason:
+            line += f" Lawyer's reason: {' '.join(reason.split())[:300]}"
+        lines.append(line)
+    return "\n".join(lines) or "(none yet)"

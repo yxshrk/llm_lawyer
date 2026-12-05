@@ -406,6 +406,62 @@ export interface RubricVersion {
   rubric: Rubric;
 }
 
+export interface RelevanceDecision {
+  document_id: UUID;
+  label: RelevanceLabel;
+  ai_label: RelevanceLabel | null;
+  issues: string[];
+  reasoning: string | null;
+  duplicates_updated: UUID[];
+}
+
+export interface RelevanceSampleDoc {
+  id: UUID;
+  title: string;
+  ai_label: RelevanceLabel | null;
+  label: RelevanceLabel | null;
+  source: "ai" | "lawyer" | "duplicate" | null;
+}
+
+export interface RelevanceSample {
+  id: UUID;
+  stratum: "relevant" | "irrelevant";
+  population: number;
+  created_at: string;
+  documents: RelevanceSampleDoc[];
+}
+
+/** A proportion from a lawyer-checked sample, with its 95% Wilson interval. */
+export interface ProportionEstimate {
+  k: number;
+  n: number;
+  value: number | null;
+  low: number | null;
+  high: number | null;
+  sample_size: number;
+}
+
+export interface RelevanceMetrics {
+  counts: {
+    ai_relevant: number;
+    ai_uncertain: number;
+    ai_irrelevant: number;
+    not_reviewed_by_ai: number;
+    lawyer_decided: number;
+  };
+  precision: ProportionEstimate | null;
+  elusion: ProportionEstimate | null;
+  recall: {
+    value: number;
+    low: number;
+    high: number;
+    estimated_found: number;
+    estimated_missed: number;
+  } | null;
+  agreement: { decided: number; agreed: number; matrix: { ai: string; lawyer: string; count: number }[] };
+  samples: RelevanceSample[];
+}
+
 // ===== API =====
 export const api = {
   // Cases
@@ -430,6 +486,23 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(rubric),
     }),
+
+  // Relevance: lawyer decisions and review quality
+  decideRelevance: (
+    docId: UUID,
+    body: { label: "relevant" | "irrelevant"; reason?: string; issues?: string[] },
+  ) =>
+    request<RelevanceDecision>(`/documents/${docId}/relevancy`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  drawRelevanceSample: (caseId: UUID, stratum: "relevant" | "irrelevant", size = 20) =>
+    request<RelevanceSample>(`/cases/${caseId}/relevancy/samples`, {
+      method: "POST",
+      body: JSON.stringify({ stratum, size }),
+    }),
+  relevanceMetrics: (caseId: UUID) =>
+    request<RelevanceMetrics>(`/cases/${caseId}/relevancy/metrics`),
 
   // Memories
   listMemories: (caseId: UUID) => request<Memory[]>(`/cases/${caseId}/memories`),
