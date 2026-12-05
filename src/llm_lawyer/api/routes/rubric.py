@@ -21,7 +21,12 @@ from llm_lawyer.db.relevance import latest_rubric
 from llm_lawyer.db.session import SessionDep
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
-from llm_lawyer.pipelines.rubric import Rubric, RubricDraftError, parse_rubric_draft
+from llm_lawyer.pipelines.rubric import (
+    Rubric,
+    RubricDraftError,
+    next_issue_number,
+    parse_rubric_draft,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/cases/{case_id}/rubric", tags=["relevance"])
@@ -35,16 +40,27 @@ class RubricOut(BaseModel):
     created_by: str | None = None
     created_at: datetime | None = None
     rubric: Rubric
+    # Every issue id any saved version has used. New issues must not reuse
+    # one, or old decisions would point at a different issue.
+    used_issue_ids: list[str] = []
 
     @classmethod
-    def of(cls, row: RelevanceRubric) -> RubricOut:
+    def of(cls, row: RelevanceRubric, used_issue_ids: set[str]) -> RubricOut:
         return cls(
             id=row.id,
             version=row.version,
             created_by=row.created_by,
             created_at=row.created_at,
             rubric=Rubric.model_validate(row.content),
+            used_issue_ids=sorted(used_issue_ids),
         )
+
+
+async def _used_issue_ids(session: AsyncSession, case_id: uuid.UUID) -> set[str]:
+    rows = await session.execute(
+        select(RelevanceRubric.content).where(RelevanceRubric.case_id == case_id)
+    )
+    return {i["id"] for content in rows.scalars() for i in content.get("issues", [])}
 
 
 async def _require_case(session: AsyncSession, case_id: uuid.UUID) -> None:
@@ -57,7 +73,7 @@ async def get_rubric(case_id: uuid.UUID, session: SessionDep) -> RubricOut:
     row = await latest_rubric(session, case_id)
     if row is None:
         raise HTTPException(404, "No relevance rubric saved for this case")
-    return RubricOut.of(row)
+    return RubricOut.of(row, await _used_issue_ids(session, case_id))
 
 
 @router.put("", response_model=RubricOut)
@@ -91,7 +107,7 @@ async def save_rubric(case_id: uuid.UUID, body: Rubric, session: SessionDep) -> 
     )
     await session.commit()
     await session.refresh(row)
-    return RubricOut.of(row)
+    return RubricOut.of(row, await _used_issue_ids(session, case_id))
 
 
 @router.post("/draft", response_model=RubricOut)
@@ -116,8 +132,9 @@ async def draft_rubric(case_id: uuid.UUID, session: SessionDep) -> RubricOut:
         logger.warning("rubric draft failed: %s", e)
         raise HTTPException(503, f"LLM unavailable: {type(e).__name__}") from e
 
+    used = await _used_issue_ids(session, case_id)
     try:
-        rubric = parse_rubric_draft(result.text)
+        rubric = parse_rubric_draft(result.text, first_id=next_issue_number(used))
     except RubricDraftError as e:
         raise HTTPException(502, f"The model's draft was unusable: {e}") from e
 
@@ -130,4 +147,4 @@ async def draft_rubric(case_id: uuid.UUID, session: SessionDep) -> RubricOut:
         metadata={"provider": result.provider, "model": result.model},
     )
     await session.commit()
-    return RubricOut(rubric=rubric)
+    return RubricOut(rubric=rubric, used_issue_ids=sorted(used))

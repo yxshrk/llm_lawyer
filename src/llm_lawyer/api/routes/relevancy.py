@@ -45,7 +45,8 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from sqlalchemy import any_, func, or_, select, update
+from sqlalchemy import String, any_, func, literal, or_, select, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
@@ -159,7 +160,7 @@ async def _plan(session: AsyncSession, run: _Run, doc_ids: list[uuid.UUID]) -> _
             .where(
                 Document.case_id == run.case_id,
                 Document.production_type == "own",
-                Document.sha256.in_(wanted),
+                Document.sha256 == any_(literal(sorted(wanted), ARRAY(String))),
                 Document.relevancy_label.is_not(None),
             )
             # A lawyer's decision wins over the AI's; then the oldest copy.
@@ -207,6 +208,7 @@ async def _save(
             relevancy_issues=decision.issues,
             relevancy_evidence=[e.as_dict() for e in decision.evidence],
             relevancy_source="ai",
+            relevancy_basis_id=None,
             relevancy_ai_label=decision.label,
             relevancy_signals=signals.as_dict() if signals else None,
             relevancy_rubric_id=run.rubric_id,
@@ -244,14 +246,18 @@ async def _copy(
     """Give ``target`` the decision of its exact duplicate ``basis_id``.
     Returns the basis, or None if there was nothing to copy or the target
     was decided by a lawyer (or deleted) meanwhile."""
+    # Lock the basis: a lawyer deciding it meanwhile would copy their decision
+    # to this target too, and must land after (not under) this copy.
     basis = (
         await session.execute(
             select(Document)
             .where(Document.id == basis_id)
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if basis is None or basis.relevancy_label is None:
+        await session.rollback()
         return None
     # Point at the original decision, not at another copy of it.
     origin = basis.relevancy_basis_id if basis.relevancy_source == "duplicate" else basis.id

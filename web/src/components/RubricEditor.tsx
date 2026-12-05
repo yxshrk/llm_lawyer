@@ -71,10 +71,10 @@ const emptyForm = (): RubricForm => ({
   notRelevant: "",
 });
 
-// Ids already used by the saved version are never reissued, so "I3" keeps
-// meaning the same issue across versions.
-function nextIssueId(issues: { id: string }[]): string {
-  const used = issues.map((i) => Number(/^I(\d+)$/.exec(i.id)?.[1] ?? 0));
+// Ids used by any saved version are never reissued, so "I3" keeps meaning
+// the same issue in every decision that names it.
+function nextIssueId(ids: string[]): string {
+  const used = ids.map((id) => Number(/^I(\d+)$/.exec(id)?.[1] ?? 0));
   return `I${Math.max(0, ...used) + 1}`;
 }
 
@@ -87,8 +87,10 @@ function validate(f: RubricForm): string | null {
 
 const input = "w-full border border-line rounded-md px-2 py-1.5 text-sm";
 
-export function RubricEditor({ caseId }: { caseId: string }) {
+export function RubricEditor({ caseId, onSaved }: { caseId: string; onSaved?: () => void }) {
   const [saved, setSaved] = useState<RubricVersion | null>(null);
+  // Ids used by any saved version (the server also numbers drafts after them).
+  const [usedIds, setUsedIds] = useState<string[]>([]);
   const [form, setForm] = useState<RubricForm | null>(null);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState<"loading" | "drafting" | "saving" | null>("loading");
@@ -101,6 +103,7 @@ export function RubricEditor({ caseId }: { caseId: string }) {
       .then((r) => {
         if (cancelled) return;
         setSaved(r);
+        setUsedIds(r?.used_issue_ids ?? []);
         setForm(r ? toForm(r.rubric) : null);
       })
       .catch((e: unknown) => !cancelled && setError(errorMessage(e)))
@@ -120,6 +123,7 @@ export function RubricEditor({ caseId }: { caseId: string }) {
     setError(null);
     try {
       const d = await api.draftRubric(caseId);
+      setUsedIds(d.used_issue_ids);
       setForm(toForm(d.rubric));
       setDirty(true);
     } catch (e: unknown) {
@@ -136,8 +140,10 @@ export function RubricEditor({ caseId }: { caseId: string }) {
     try {
       const v = await api.saveRubric(caseId, fromForm(form));
       setSaved(v);
+      setUsedIds(v.used_issue_ids);
       setForm(toForm(v.rubric));
       setDirty(false);
+      onSaved?.();
     } catch (e: unknown) {
       setError(errorMessage(e, "Save failed"));
     } finally {
@@ -285,7 +291,7 @@ export function RubricEditor({ caseId }: { caseId: string }) {
                   issues: [
                     ...f.issues,
                     {
-                      id: nextIssueId([...f.issues, ...(saved?.rubric.issues ?? [])]),
+                      id: nextIssueId([...f.issues.map((i) => i.id), ...usedIds]),
                       title: "",
                       description: "",
                       terms: "",

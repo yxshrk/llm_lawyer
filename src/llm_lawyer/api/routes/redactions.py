@@ -26,12 +26,12 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import delete, select
+from sqlalchemy import delete, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
 from llm_lawyer.db.models import Case, Chunk, Document, Redaction
-from llm_lawyer.db.relevance import production_status, relevant_families
+from llm_lawyer.db.relevance import in_production, production_status
 from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
@@ -279,31 +279,22 @@ async def stream_case_redactions(
     async with new_session() as session:
         if await session.get(Case, case_id) is None:
             raise HTTPException(404, "Case not found")
-        docs = (
+        own_total = (
             await session.execute(
-                select(Document)
-                .where(Document.case_id == case_id, Document.production_type == "own")
-                .order_by(Document.created_at)
+                select(func.count()).select_from(Document).where(
+                    Document.case_id == case_id, Document.production_type == "own"
+                )
             )
-        ).scalars().all()
-        families = await relevant_families(session, case_id)
-        produced = [
-            d for d in docs if d.relevancy_label == "relevant" or d.email_id in families
-        ]
+        ).scalar_one()
+        produced = (Document.case_id == case_id, in_production())
+        n_produced = (
+            await session.execute(select(func.count()).select_from(Document).where(*produced))
+        ).scalar_one()
+        stmt = select(Document.id, Document.title).where(*produced)
         if only_new:
-            done = set(
-                (
-                    await session.execute(
-                        select(Redaction.document_id)
-                        .where(Redaction.document_id.in_([d.id for d in produced]))
-                        .distinct()
-                    )
-                ).scalars()
-            )
-            todo = [(d.id, d.title) for d in produced if d.id not in done]
-        else:
-            todo = [(d.id, d.title) for d in produced]
-        not_in_production = len(docs) - len(produced)
+            stmt = stmt.where(~exists().where(Redaction.document_id == Document.id))
+        todo = (await session.execute(stmt.order_by(Document.created_at))).tuples().all()
+        not_in_production = own_total - n_produced
 
     async def gen() -> AsyncIterator[str]:
         yield json.dumps({"type": "started", "documents": len(todo),

@@ -98,7 +98,10 @@ def _embed_pinned(texts: list[str], input_type: str, model: str) -> Embeddings:
     if model == s.openai_embedding_model:
         if not s.openai_api_key:
             raise EmbeddingUnavailable(f"{model} is unavailable (no OPENAI_API_KEY)")
-        return Embeddings(_embed_openai(texts), model)
+        try:
+            return Embeddings(_embed_openai(texts), model)
+        except Exception as e:
+            raise EmbeddingUnavailable(f"{model} failed: {type(e).__name__}") from e
     raise EmbeddingUnavailable(f"unknown embedding model {model!r}")
 
 

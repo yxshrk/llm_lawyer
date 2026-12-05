@@ -42,6 +42,7 @@ from llm_lawyer.db.models import (
     Redaction,
     RedactionChallenge,
 )
+from llm_lawyer.db.relevance import in_production
 from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
@@ -87,20 +88,22 @@ async def _build_aggregate(session, case_id: uuid.UUID) -> dict:
     )
     doc_title = {d.id: d.title for d in own_docs + opposing_docs}
 
-    # --- Privilege log: accepted/modified redactions on our own docs ---
-    own_ids = [d.id for d in own_docs]
-    redactions: list[Redaction] = []
-    if own_ids:
-        redactions = list(
-            (
-                await session.execute(
-                    select(Redaction).where(
-                        Redaction.document_id.in_(own_ids),
-                        Redaction.status.in_(_ACCEPTED),
-                    )
+    # --- Privilege log: accepted/modified redactions on what we produce ---
+    # A document later found not relevant isn't produced, so its redactions
+    # don't belong in the log.
+    redactions: list[Redaction] = list(
+        (
+            await session.execute(
+                select(Redaction)
+                .join(Document, Document.id == Redaction.document_id)
+                .where(
+                    Document.case_id == case_id,
+                    in_production(),
+                    Redaction.status.in_(_ACCEPTED),
                 )
-            ).scalars().all()
-        )
+            )
+        ).scalars().all()
+    )
 
     # --- Q&A rehearsal: newest run's challenges, keyed by redaction ---
     qa_rows = list(

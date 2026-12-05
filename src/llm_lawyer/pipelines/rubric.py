@@ -20,6 +20,7 @@ version it was made under.
 """
 from __future__ import annotations
 
+import re
 from datetime import date
 from typing import Annotated, Any
 
@@ -121,13 +122,21 @@ def _iso_date(value: Any) -> date | None:
         return None
 
 
-def parse_rubric_draft(response_text: str) -> Rubric:
+def next_issue_number(used_ids: set[str] | list[str]) -> int:
+    """The first ``I<n>`` number above every id already used. Ids are never
+    reused: decisions made under an old version still name their issues."""
+    numbers = [int(m.group(1)) for i in used_ids if (m := re.fullmatch(r"I(\d+)", i))]
+    return max(numbers, default=0) + 1
+
+
+def parse_rubric_draft(response_text: str, *, first_id: int = 1) -> Rubric:
     """Build a valid :class:`Rubric` from a model's JSON draft.
 
     Tolerant of the usual drift (``name`` for ``title``, a bare string where a
     list was asked for, malformed dates): bad items are dropped, not fatal.
-    Issue ids are assigned here (``I1``, ``I2``…) rather than trusted from the
-    model, so they are always unique and well-formed. Raises
+    Issue ids are assigned here (``I<first_id>``, then up) rather than trusted
+    from the model, so they are always unique, well-formed, and (given the
+    right ``first_id``) never collide with ids an earlier version used. Raises
     :class:`RubricDraftError` only if no usable issue survives.
     """
     data = extract_json(response_text)
@@ -145,7 +154,7 @@ def parse_rubric_draft(response_text: str) -> Rubric:
             continue
         issues.append(
             Issue(
-                id=f"I{len(issues) + 1}",
+                id=f"I{first_id + len(issues)}",
                 title=title,
                 description=_text(item.get("description"), 2000),
                 key_terms=_strings(item.get("key_terms"), limit=30),

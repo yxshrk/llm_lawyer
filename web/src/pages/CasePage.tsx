@@ -47,6 +47,8 @@ export default function CasePage() {
   const [emails, setEmails] = useState<Email[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [rubric, setRubric] = useState<RubricVersion | null>(null);
+  // Bumped on every full refresh; panels that aggregate refetch on it.
+  const [dataVersion, setDataVersion] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [uploadName, setUploadName] = useState<string | undefined>();
   const { make: makeEvent } = useActivityLog();
@@ -73,6 +75,7 @@ export default function CasePage() {
     setEmails(e);
     setMemories(m);
     setRubric(r);
+    setDataVersion((v) => v + 1);
   };
 
   useEffect(() => {
@@ -144,7 +147,8 @@ export default function CasePage() {
                     relevancy_issues: ev.issues,
                     relevancy_evidence: ev.evidence,
                     relevancy_signals: ev.signals,
-                    relevancy_source: "ai",
+                    relevancy_source: ev.duplicate_of ? "duplicate" : "ai",
+                    relevancy_basis_id: ev.duplicate_of ?? null,
                     relevancy_stale: false,
                   }
                 : d,
@@ -287,6 +291,7 @@ export default function CasePage() {
           onRunRelevancy={runRelevancy}
           onRunRedactions={runCaseRedactions}
           rubricIssues={rubric?.rubric.issues ?? []}
+          dataVersion={dataVersion}
         />
       )}
       {topTab === "opposing" && (
@@ -459,10 +464,13 @@ function LawyerDecision({
     setBusy(true);
     setError(null);
     try {
+      // Only ids in the current rubric: one the rubric has dropped can't be
+      // shown, so it mustn't be sent either.
+      const current = picked.filter((id) => issues.some((i) => i.id === id));
       await api.decideRelevance(d.id, {
         label,
         reason: reason.trim() || undefined,
-        issues: label === "relevant" ? picked : [],
+        issues: label === "relevant" ? current : [],
       });
       onDecided();
     } catch (e: unknown) {
@@ -676,6 +684,7 @@ function PipelineTab({
   onRunRelevancy,
   onRunRedactions,
   rubricIssues = [],
+  dataVersion = 0,
 }: {
   side: ProductionType;
   caseId: string;
@@ -686,6 +695,7 @@ function PipelineTab({
   onRunRelevancy?: (mode: "pending" | "all") => void;
   onRunRedactions?: () => void;
   rubricIssues?: RubricIssue[];
+  dataVersion?: number;
 }) {
   const [sub, setSub] = useState<PipelineSub>("documents");
   const isOpposing = side === "opposing";
@@ -741,6 +751,7 @@ function PipelineTab({
           onRunRedactions={onRunRedactions}
           onChanged={onChanged}
           rubricIssues={rubricIssues}
+          dataVersion={dataVersion}
         />
       ) : (
         <EmailsTable
@@ -763,6 +774,7 @@ function DocumentsTable({
   onRunRedactions,
   onChanged,
   rubricIssues,
+  dataVersion,
 }: {
   caseId: string;
   docs: CaseDocument[];
@@ -772,6 +784,7 @@ function DocumentsTable({
   onRunRedactions?: () => void;
   onChanged: () => void;
   rubricIssues: RubricIssue[];
+  dataVersion: number;
 }) {
   const produced = docs.filter((d) => d.relevancy_label === "relevant" || d.relevancy_family_relevant).length;
   return (
@@ -815,7 +828,7 @@ function DocumentsTable({
           Ingests, chunks, embeds, and labels as <b>{side}</b> production.
         </span>
       </div>
-      {side === "own" && <RelevanceQc caseId={caseId} onChanged={onChanged} refreshKey={docs} />}
+      {side === "own" && <RelevanceQc caseId={caseId} onChanged={onChanged} refreshKey={dataVersion} />}
       {docs.length === 0 ? (
         <div className="p-8 text-center border border-dashed border-line rounded-lg text-muted">
           No documents yet.
@@ -1055,7 +1068,7 @@ function CaseContextTab({
             onChanged={onChanged}
           />
         ))}
-        <RubricEditor caseId={caseId} />
+        <RubricEditor caseId={caseId} onSaved={onChanged} />
       </div>
     </div>
   );

@@ -7,11 +7,17 @@ and having a lawyer decide every sampled document:
 * **elusion**: the share of the "not relevant" pile the lawyer finds
   relevant, i.e. what the review would have let slip out of production.
 
-From those, and from the lawyer's decisions on the "needs review" pile:
+From those, and from what lawyers have decided directly:
 
-    found  = precision x |AI relevant| + |needs-review the lawyer found relevant|
+    found  = precision x |AI relevant| + |known relevant|
     missed = elusion   x |AI not relevant|
     recall = found / (found + missed)
+
+"Known relevant" is documents a lawyer decided relevant outside the two
+sampled piles (the AI's needs-review documents, or ones it never reviewed).
+The estimate assumes nothing is left undecided: an undecided document isn't
+produced, and nothing is known about it, so the caller withholds recall
+until the queue is empty.
 
 The recall range combines the ends of the two Wilson intervals (low precision
 with high elusion, and the reverse). That is conservative rather than an
@@ -77,8 +83,10 @@ class RecallEstimate:
         }
 
 
-def _ratio(found: float, missed: float) -> float:
-    return found / (found + missed) if found + missed > 0 else 1.0
+def _ratio(found: float, missed: float) -> float | None:
+    """found / (found + missed); None when no relevant documents are
+    estimated anywhere (0/0 is not 100% recall)."""
+    return found / (found + missed) if found + missed > 0 else None
 
 
 def estimate_recall(
@@ -87,18 +95,24 @@ def estimate_recall(
     elusion: Proportion,
     ai_relevant: int,
     ai_irrelevant: int,
-    confirmed_from_review: int = 0,
+    known_relevant: int = 0,
 ) -> RecallEstimate | None:
-    """None until both samples have at least one lawyer decision."""
+    """None until both samples have a lawyer decision, or when nothing
+    relevant is estimated to exist at all."""
     p, e = precision.interval, elusion.interval
     if p is None or e is None or precision.value is None or elusion.value is None:
         return None
-    found = precision.value * ai_relevant + confirmed_from_review
+    found = precision.value * ai_relevant + known_relevant
     missed = elusion.value * ai_irrelevant
+    value = _ratio(found, missed)
+    if value is None:
+        return None
+    low = _ratio(p[0] * ai_relevant + known_relevant, e[1] * ai_irrelevant)
+    high = _ratio(p[1] * ai_relevant + known_relevant, e[0] * ai_irrelevant)
     return RecallEstimate(
-        value=_ratio(found, missed),
-        low=_ratio(p[0] * ai_relevant + confirmed_from_review, e[1] * ai_irrelevant),
-        high=_ratio(p[1] * ai_relevant + confirmed_from_review, e[0] * ai_irrelevant),
+        value=value,
+        low=0.0 if low is None else low,
+        high=1.0 if high is None else high,
         estimated_found=found,
         estimated_missed=missed,
     )

@@ -4,10 +4,11 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import BindParameter, literal, or_, select
+from sqlalchemy import BindParameter, ColumnElement, and_, exists, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from llm_lawyer.db.models import Document, RelevanceRubric
 
@@ -15,6 +16,25 @@ from llm_lawyer.db.models import Document, RelevanceRubric
 NOT_LAWYER_DECIDED = or_(
     Document.relevancy_source.is_(None), Document.relevancy_source != "lawyer"
 )
+
+
+def in_production() -> ColumnElement[bool]:
+    """SQL predicate on ``Document``: an own document that goes out, i.e. is
+    relevant or shares an email family with a relevant document. The query
+    form of :func:`production_status`, for privilege logs and bulk runs."""
+    sibling = aliased(Document)
+    family_relevant = exists().where(
+        sibling.email_id == Document.email_id,
+        sibling.production_type == "own",
+        sibling.relevancy_label == "relevant",
+    )
+    return and_(
+        Document.production_type == "own",
+        or_(
+            Document.relevancy_label == "relevant",
+            and_(Document.email_id.is_not(None), family_relevant),
+        ),
+    )
 
 
 def uuid_array(ids: Sequence[uuid.UUID]) -> BindParameter:

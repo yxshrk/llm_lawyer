@@ -600,10 +600,10 @@ async def test_samples_and_metrics(api, llm, case_id):
     docs["package"] = AMBIGUOUS
     ids = await _ai_reviewed(api, llm, case_id, docs)
 
-    empty = await api.get(f"/cases/{case_id}/relevancy/metrics")
-    assert empty.json()["counts"] == {"ai_relevant": 4, "ai_uncertain": 1, "ai_irrelevant": 6,
-                                      "not_reviewed_by_ai": 0, "lawyer_decided": 0}
-    assert empty.json()["recall"] is None
+    empty = (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()
+    assert empty["counts"] == {"ai_relevant": 4, "ai_uncertain": 1, "ai_irrelevant": 6,
+                               "needs_lawyer": 1, "awaiting_ai": 0, "lawyer_decided": 0}
+    assert empty["recall"] is None and "sample" in empty["recall_note"]
 
     # A reproducible draw from the not-relevant pile.
     draw = lambda **kw: api.post(f"/cases/{case_id}/relevancy/samples", json=kw)  # noqa: E731
@@ -624,6 +624,13 @@ async def test_samples_and_metrics(api, llm, case_id):
     for i, d in enumerate(rel_sample["documents"]):
         await api.patch(f"/documents/{d['id']}/relevancy",
                         json={"label": "irrelevant" if i == 0 else "relevant"})
+
+    # Recall is withheld while the needs-review document is undecided: it
+    # isn't produced, and nobody knows yet whether it is relevant.
+    waiting = (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()
+    assert waiting["recall"] is None and "await" in waiting["recall_note"]
+    assert waiting["precision"]["n"] == 4
+
     await api.patch(f"/documents/{ids['package']}/relevancy", json={"label": "relevant"})
 
     m = (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()
@@ -722,3 +729,95 @@ async def test_case_redaction_run_covers_the_production(api, llm, case_id):
         again = [json.loads(line) async for line in r.aiter_lines() if line]
     assert again[0]["documents"] == 0
     assert (await api.post(f"/cases/{uuid.uuid4()}/redactions/stream")).status_code == 404
+
+
+
+async def test_samples_from_an_older_rubric_are_not_used(api, llm, case_id):
+    docs = {f"vacation {i}": f"{VACATION} #{i}" for i in range(3)}
+    await _ai_reviewed(api, llm, case_id, docs)
+    sample = (await api.post(f"/cases/{case_id}/relevancy/samples",
+                             json={"stratum": "irrelevant", "size": 3})).json()
+    assert sample["stale"] is False and all(d["in_pile"] for d in sample["documents"])
+    for d in sample["documents"]:
+        await api.patch(f"/documents/{d['id']}/relevancy", json={"label": "irrelevant"})
+    assert (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()["elusion"]["n"] == 3
+
+    await api.put(f"/cases/{case_id}/rubric", json={**RUBRIC, "key_terms": ["Plague"]})
+    m = (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()
+    assert m["samples"][0]["stale"] is True and m["elusion"] is None
+    assert m["counts"]["ai_irrelevant"] == 0  # no pile exists yet under v2
+
+
+async def test_a_relabelled_document_leaves_its_sample(api, llm, case_id):
+    ids = await _ai_reviewed(api, llm, case_id, {"vacation": VACATION})
+    sample = (await api.post(f"/cases/{case_id}/relevancy/samples",
+                             json={"stratum": "irrelevant"})).json()
+    await api.patch(f"/documents/{ids['vacation']}/relevancy", json={"label": "relevant"})
+    async with new_session() as s:  # a later AI pass had relabelled it
+        doc = await s.get(Document, uuid.UUID(ids["vacation"]))
+        doc.relevancy_ai_label = "uncertain"
+        await s.commit()
+    m = (await api.get(f"/cases/{case_id}/relevancy/metrics")).json()
+    [d] = m["samples"][0]["documents"]
+    assert d["id"] == sample["documents"][0]["id"] and d["in_pile"] is False
+    assert m["elusion"]["n"] == 0
+
+
+async def test_a_lawyer_decision_shows_no_ai_confidence(api, llm, case_id):
+    ids = await _ai_reviewed(api, llm, case_id, {"vacation": VACATION})
+    assert (await _listed(api, case_id))["vacation"]["relevancy_score"] == 0.95
+    await api.patch(f"/documents/{ids['vacation']}/relevancy", json={"label": "relevant"})
+    assert (await _listed(api, case_id))["vacation"]["relevancy_score"] is None
+
+
+async def test_issue_ids_are_never_reused(api, llm, case_id):
+    v1 = (await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)).json()
+    assert v1["used_issue_ids"] == ["I1", "I2"]
+    v2 = (await api.put(f"/cases/{case_id}/rubric",
+                        json={**RUBRIC, "issues": RUBRIC["issues"][:1]})).json()
+    assert v2["used_issue_ids"] == ["I1", "I2"]  # I2 is retired, not free
+
+    await api.post(f"/cases/{case_id}/memories",
+                   json={"kind": "key_legal_issues", "content": "Fraud"})
+    llm.reply = lambda m: json.dumps({"issues": [{"title": "A"}, {"title": "B"}]})
+    draft = (await api.post(f"/cases/{case_id}/rubric/draft")).json()
+    assert [i["id"] for i in draft["rubric"]["issues"]] == ["I3", "I4"]
+
+
+async def test_signals_survive_an_openai_embedding_failure(api, llm, case_id, monkeypatch):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    await _doc(case_id, "transfer", TRANSFER)
+    async with new_session() as s:
+        await s.execute(Chunk.__table__.update().values(
+            embedding=_bow_vector(TRANSFER), embedding_model="text-embedding-3-small"))
+        await s.commit()
+
+    def rate_limited(texts):
+        raise RuntimeError("429 from the embeddings API")
+
+    monkeypatch.setattr(embeddings, "_embed_openai", rate_limited)
+    llm.reply = review_by_content
+    events = await _review(api, case_id)
+    assert _docs(events)["transfer"]["label"] == "relevant" and events[-1]["type"] == "done"
+
+
+async def test_documents_no_longer_produced_leave_the_privilege_log_and_rehearsal(api, llm, case_id):
+    doc = await _doc(case_id, "memo", SSN_TEXT)
+    await _set_label(doc, "relevant")
+    llm.reply = redact_ssn
+    await api.post(f"/documents/{doc}/redactions/run")
+    [red] = (await api.get(f"/documents/{doc}/redactions")).json()
+    await api.patch(f"/redactions/{red['id']}", json={"status": "accepted"})
+
+    from llm_lawyer.api.routes.consolidated import _build_aggregate
+
+    async with new_session() as s:
+        assert len((await _build_aggregate(s, uuid.UUID(case_id)))["privilege_log"]) == 1
+    await _set_label(doc, "irrelevant", source="lawyer")  # later found not relevant
+    async with new_session() as s:
+        assert (await _build_aggregate(s, uuid.UUID(case_id)))["privilege_log"] == []
+    llm.calls.clear()
+    async with api.stream("POST", f"/cases/{case_id}/qa/run") as r:
+        events = [json.loads(line) async for line in r.aiter_lines() if line]
+    assert not [e for e in events if e["type"] == "challenge"]
+    assert llm.calls == []

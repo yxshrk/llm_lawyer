@@ -39,7 +39,7 @@ from sqlalchemy.types import Text
 from llm_lawyer.db.models import Chunk, Document, Email
 from llm_lawyer.db.relevance import uuid_array
 from llm_lawyer.pipelines.rubric import Issue, Person, Rubric
-from llm_lawyer.rag.embeddings import EmbeddingUnavailable, embed_queries
+from llm_lawyer.rag.embeddings import embed_queries
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +182,7 @@ async def gather_signals(
     for model in filter(None, models):
         try:
             vectors = (await embed_queries(queries, model=model)).vectors
-        except EmbeddingUnavailable as e:
+        except Exception as e:  # best-effort: review goes ahead without similarity
             logger.warning("relevance signals: no issue similarity for %s chunks: %s", model, e)
             continue
         for issue, vector in zip(rubric.issues, vectors, strict=True):

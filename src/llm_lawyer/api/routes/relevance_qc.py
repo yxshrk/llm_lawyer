@@ -9,6 +9,12 @@
 * ``GET /cases/{id}/relevancy/metrics``: precision, elusion and estimated
   recall from the latest sample of each pile (see ``pipelines/metrics.py``),
   plus agreement on every document a lawyer has decided.
+
+A *pile* is the documents the AI gave one label under the current rubric.
+Samples drawn under an older rubric are reported as stale and not used, and
+recall is withheld while documents still await the AI or a lawyer: they
+aren't produced, so they can't be counted as found, and nothing is known
+yet about how many of them are relevant.
 """
 from __future__ import annotations
 
@@ -20,12 +26,12 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, any_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
 from llm_lawyer.db.models import Case, Document, RelevanceSample
-from llm_lawyer.db.relevance import NOT_LAWYER_DECIDED, latest_rubric
+from llm_lawyer.db.relevance import NOT_LAWYER_DECIDED, latest_rubric, uuid_array
 from llm_lawyer.db.session import SessionDep
 from llm_lawyer.pipelines.metrics import Proportion, estimate_recall
 from llm_lawyer.pipelines.rubric import Rubric
@@ -82,6 +88,7 @@ async def decide_relevance(
 
     def apply(target: Document, *, source: str, basis: uuid.UUID | None) -> None:
         target.relevancy_label = body.label
+        target.relevancy_score = None  # the AI's confidence was in its own label
         target.relevancy_source = source
         target.relevancy_issues = issues
         target.relevancy_evidence = evidence
@@ -162,10 +169,13 @@ class SampleDoc(BaseModel):
     ai_label: str | None
     label: str | None
     source: str | None
+    # Still in the pile it was drawn from (same AI label, current rubric).
+    # A document the AI has since relabelled no longer speaks for that pile.
+    in_pile: bool
 
     @property
     def checked(self) -> bool:
-        return self.source == "lawyer"
+        return self.in_pile and self.source == "lawyer"
 
 
 class SampleOut(BaseModel):
@@ -173,13 +183,30 @@ class SampleOut(BaseModel):
     stratum: str
     population: int
     created_at: datetime
+    # Drawn under an older rubric version: it describes piles that no longer
+    # exist, so it isn't used for estimates.
+    stale: bool
     documents: list[SampleDoc]
 
 
-async def _sample_out(session: AsyncSession, sample: RelevanceSample) -> SampleOut:
+def _pile(case_id: uuid.UUID, rubric_id: uuid.UUID, stratum: str) -> tuple:
+    """One AI pile: own documents the AI labelled ``stratum`` under the
+    current rubric. Earlier labels (older rubrics, the old similarity pass)
+    belong to no pile."""
+    return (
+        Document.case_id == case_id,
+        Document.production_type == "own",
+        Document.relevancy_rubric_id == rubric_id,
+        Document.relevancy_ai_label == stratum,
+    )
+
+
+async def _sample_out(
+    session: AsyncSession, sample: RelevanceSample, current_rubric_id: uuid.UUID | None
+) -> SampleOut:
     ids = [uuid.UUID(i) for i in sample.document_ids]
     rows = (
-        await session.execute(select(Document).where(Document.id.in_(ids)))
+        await session.execute(select(Document).where(Document.id == any_(uuid_array(ids))))
     ).scalars().all()
     by_id = {d.id: d for d in rows}
     return SampleOut(
@@ -187,9 +214,17 @@ async def _sample_out(session: AsyncSession, sample: RelevanceSample) -> SampleO
         stratum=sample.stratum,
         population=sample.population,
         created_at=sample.created_at,
+        stale=sample.rubric_id is None or sample.rubric_id != current_rubric_id,
         documents=[  # deleted documents drop out of the sample
-            SampleDoc(id=d.id, title=d.title, ai_label=d.relevancy_ai_label,
-                      label=d.relevancy_label, source=d.relevancy_source)
+            SampleDoc(
+                id=d.id,
+                title=d.title,
+                ai_label=d.relevancy_ai_label,
+                label=d.relevancy_label,
+                source=d.relevancy_source,
+                in_pile=(d.relevancy_ai_label == sample.stratum
+                         and d.relevancy_rubric_id == current_rubric_id),
+            )
             for d in (by_id.get(i) for i in ids) if d is not None
         ],
     )
@@ -199,30 +234,30 @@ async def _sample_out(session: AsyncSession, sample: RelevanceSample) -> SampleO
 async def draw_sample(case_id: uuid.UUID, body: SampleIn, session: SessionDep) -> SampleOut:
     if await session.get(Case, case_id) is None:
         raise HTTPException(404, "Case not found")
+    rubric_row = await latest_rubric(session, case_id)
+    if rubric_row is None:
+        raise HTTPException(409, "Save a relevance rubric and run the review first")
     population = list(
         (
             await session.execute(
                 select(Document.id)
-                .where(
-                    Document.case_id == case_id,
-                    Document.production_type == "own",
-                    Document.relevancy_ai_label == body.stratum,
-                )
+                .where(*_pile(case_id, rubric_row.id, body.stratum))
                 .order_by(Document.id)  # a fixed order, so a seed reproduces the draw
             )
         ).scalars()
     )
     if not population:
-        raise HTTPException(409, f"The AI has labelled no documents {body.stratum!r} yet")
+        raise HTTPException(
+            409, f"The AI has labelled no documents {body.stratum!r} under the current rubric"
+        )
     rng = random.Random(body.seed) if body.seed is not None else random.SystemRandom()
     chosen = rng.sample(population, min(body.size, len(population)))
-    rubric_row = await latest_rubric(session, case_id)
     sample = RelevanceSample(
         case_id=case_id,
         stratum=body.stratum,
         population=len(population),
         document_ids=[str(i) for i in chosen],
-        rubric_id=rubric_row.id if rubric_row else None,
+        rubric_id=rubric_row.id,
     )
     session.add(sample)
     await session.flush()
@@ -234,11 +269,11 @@ async def draw_sample(case_id: uuid.UUID, body: SampleIn, session: SessionDep) -
         target_id=str(sample.id),
         summary=f"{len(chosen)} of {len(population)} AI-{body.stratum} documents",
         metadata={"stratum": body.stratum, "size": len(chosen), "population": len(population),
-                  "seed": body.seed},
+                  "seed": body.seed, "rubric_version": rubric_row.version},
     )
     await session.commit()
     await session.refresh(sample)
-    return await _sample_out(session, sample)
+    return await _sample_out(session, sample, rubric_row.id)
 
 
 # --------------------------------------------------------------------------
@@ -249,13 +284,21 @@ class MetricsOut(BaseModel):
     precision: dict | None
     elusion: dict | None
     recall: dict | None
+    # Why recall isn't reported yet, when it isn't.
+    recall_note: str | None
     agreement: dict
     samples: list[SampleOut]
 
 
-def _checked(sample: SampleOut, *, relevant: bool) -> Proportion:
+def _checked(sample: SampleOut) -> Proportion:
+    """Lawyer-relevant share among the sampled documents a lawyer has checked."""
     checked = [d for d in sample.documents if d.checked]
-    return Proportion(sum((d.label == "relevant") == relevant for d in checked), len(checked))
+    return Proportion(sum(d.label == "relevant" for d in checked), len(checked))
+
+
+async def _count(session: AsyncSession, *where) -> int:
+    stmt = select(func.count()).select_from(Document).where(*where)
+    return (await session.execute(stmt)).scalar_one()
 
 
 @router.get("/cases/{case_id}/relevancy/metrics", response_model=MetricsOut)
@@ -263,31 +306,30 @@ async def relevance_metrics(case_id: uuid.UUID, session: SessionDep) -> MetricsO
     if await session.get(Case, case_id) is None:
         raise HTTPException(404, "Case not found")
     own = (Document.case_id == case_id, Document.production_type == "own")
+    rubric_row = await latest_rubric(session, case_id)
+    rubric_id = rubric_row.id if rubric_row else None
 
-    by_ai = dict(
-        (
-            await session.execute(
-                select(Document.relevancy_ai_label, func.count()).where(*own)
-                .group_by(Document.relevancy_ai_label)
-            )
-        ).tuples().all()
-    )
-    decided = (
-        await session.execute(
-            select(Document.relevancy_ai_label, Document.relevancy_label)
-            .where(*own, Document.relevancy_source == "lawyer")
-        )
-    ).tuples().all()
-    matrix: Counter[tuple[str, str]] = Counter(
-        (ai, lawyer) for ai, lawyer in decided if ai is not None
-    )
+    in_any_pile = and_(Document.relevancy_rubric_id == rubric_id,
+                       Document.relevancy_ai_label.is_not(None))
     counts = {
-        "ai_relevant": by_ai.get("relevant", 0),
-        "ai_uncertain": by_ai.get("uncertain", 0),
-        "ai_irrelevant": by_ai.get("irrelevant", 0),
-        "not_reviewed_by_ai": by_ai.get(None, 0),
-        "lawyer_decided": len(decided),
+        "ai_relevant": await _count(session, *_pile(case_id, rubric_id, "relevant")),
+        "ai_uncertain": await _count(session, *_pile(case_id, rubric_id, "uncertain")),
+        "ai_irrelevant": await _count(session, *_pile(case_id, rubric_id, "irrelevant")),
+        # Not produced until someone decides them:
+        "needs_lawyer": await _count(
+            session, *_pile(case_id, rubric_id, "uncertain"), Document.relevancy_label == "uncertain"
+        ),
+        "awaiting_ai": await _count(
+            session, *own, NOT_LAWYER_DECIDED,
+            or_(Document.relevancy_rubric_id.is_(None), Document.relevancy_rubric_id != rubric_id),
+        ),
+        "lawyer_decided": await _count(session, *own, Document.relevancy_source == "lawyer"),
     }
+    # Relevant for certain, without estimating: needs-review documents a
+    # lawyer found relevant, and lawyer decisions outside the AI's piles.
+    known_relevant = await _count(
+        session, *_pile(case_id, rubric_id, "uncertain"), Document.relevancy_label == "relevant"
+    ) + await _count(session, *own, Document.relevancy_label == "relevant", ~in_any_pile)
 
     samples: dict[str, SampleOut] = {}
     for stratum in ("relevant", "irrelevant"):
@@ -300,31 +342,54 @@ async def relevance_metrics(case_id: uuid.UUID, session: SessionDep) -> MetricsO
             )
         ).scalar_one_or_none()
         if latest is not None:
-            samples[stratum] = await _sample_out(session, latest)
+            samples[stratum] = await _sample_out(session, latest, rubric_id)
 
-    precision = _checked(samples["relevant"], relevant=True) if "relevant" in samples else None
-    elusion = _checked(samples["irrelevant"], relevant=True) if "irrelevant" in samples else None
-    recall = None
-    if precision and elusion:
+    def usable(stratum: str) -> Proportion | None:
+        sample = samples.get(stratum)
+        return None if sample is None or sample.stale else _checked(sample)
+
+    precision, elusion = usable("relevant"), usable("irrelevant")
+    unresolved = counts["needs_lawyer"] + counts["awaiting_ai"]
+    recall, note = None, None
+    if precision is None or elusion is None:
+        note = "Needs a current sample of both piles, checked by a lawyer."
+    elif unresolved:
+        # Undecided documents aren't produced; until they are decided recall
+        # can't be bounded honestly.
+        note = f"{unresolved} document(s) still await the AI or a lawyer's decision."
+    else:
         recall = estimate_recall(
             precision=precision,
             elusion=elusion,
             ai_relevant=counts["ai_relevant"],
             ai_irrelevant=counts["ai_irrelevant"],
-            confirmed_from_review=matrix[("uncertain", "relevant")],
+            known_relevant=known_relevant,
         )
+        if recall is None:
+            note = "Not estimable yet: check more sampled documents."
+
+    decided = (
+        await session.execute(
+            select(Document.relevancy_ai_label, Document.relevancy_label)
+            .where(*own, Document.relevancy_source == "lawyer")
+        )
+    ).tuples().all()
+    matrix: Counter[tuple[str, str]] = Counter(
+        (ai, lawyer) for ai, lawyer in decided if ai is not None
+    )
 
     def with_sample(p: Proportion | None, stratum: str) -> dict | None:
         if p is None:
             return None
-        s = samples[stratum]
-        return {**p.as_dict(), "sample_id": str(s.id), "sample_size": len(s.documents)}
+        sample = samples[stratum]
+        return {**p.as_dict(), "sample_id": str(sample.id), "sample_size": len(sample.documents)}
 
     return MetricsOut(
         counts=counts,
         precision=with_sample(precision, "relevant"),
         elusion=with_sample(elusion, "irrelevant"),
         recall=recall.as_dict() if recall else None,
+        recall_note=note,
         agreement={
             # Every lawyer decision on an AI-reviewed document. Not a random
             # sample (lawyers open what they choose), so it describes, it

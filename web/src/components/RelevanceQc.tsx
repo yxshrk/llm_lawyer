@@ -42,8 +42,8 @@ export function RelevanceQc({
 }: {
   caseId: string;
   onChanged: () => void;
-  /** Changes when the documents change (e.g. after a review run). */
-  refreshKey: unknown;
+  /** Bumped when the case's data is reloaded (e.g. after a review run). */
+  refreshKey: number;
 }) {
   const [m, setM] = useState<RelevanceMetrics | null>(null);
   const [busy, setBusy] = useState(false);
@@ -108,9 +108,14 @@ export function RelevanceQc({
       </div>
 
       <div className="text-xs text-muted mb-3">
-        AI: {c.ai_relevant} relevant · {c.ai_uncertain} need review · {c.ai_irrelevant} not relevant
-        {c.not_reviewed_by_ai > 0 && ` · ${c.not_reviewed_by_ai} not reviewed`} · lawyer decided{" "}
-        {c.lawyer_decided} ({m.agreement.agreed}/{m.agreement.decided} agreed with the AI)
+        AI (current rubric): {c.ai_relevant} relevant · {c.ai_uncertain} need review ·{" "}
+        {c.ai_irrelevant} not relevant · lawyer decided {c.lawyer_decided} ({m.agreement.agreed}/
+        {m.agreement.decided} agreed with the AI)
+        {(c.needs_lawyer > 0 || c.awaiting_ai > 0) && (
+          <span className="text-amber-700">
+            {" "}· not produced yet: {c.needs_lawyer} awaiting a lawyer, {c.awaiting_ai} awaiting the AI
+          </span>
+        )}
       </div>
 
       <div className="grid grid-cols-3 gap-3 mb-3">
@@ -130,7 +135,7 @@ export function RelevanceQc({
               </div>
             </>
           ) : (
-            <div className="text-xs text-muted mt-1">Needs a checked sample of both piles</div>
+            <div className="text-xs text-muted mt-1">{m.recall_note}</div>
           )}
         </div>
       </div>
@@ -155,12 +160,17 @@ function SampleList({
   busy: boolean;
   act: (fn: () => Promise<unknown>) => void;
 }) {
-  const checked = sample.documents.filter((d) => d.source === "lawyer").length;
+  const checked = sample.documents.filter((d) => d.in_pile && d.source === "lawyer").length;
   return (
     <details className="mt-2 bg-white border border-line rounded-md">
       <summary className="px-3 py-2 text-xs cursor-pointer">
         {sample.stratum === "relevant" ? "Relevant" : "Not-relevant"} pile sample:{" "}
         {sample.documents.length} of {sample.population} · {checked}/{sample.documents.length} checked
+        {sample.stale && (
+          <span className="ml-2 text-amber-700">
+            · drawn under an older rubric, not used; draw a new one
+          </span>
+        )}
       </summary>
       <ul className="divide-y divide-line">
         {sample.documents.map((d) => (

@@ -425,6 +425,8 @@ export interface RubricVersion {
   created_by: string | null;
   created_at: string | null;
   rubric: Rubric;
+  /** Every issue id any saved version has used; never reissue one. */
+  used_issue_ids: string[];
 }
 
 export interface RelevanceDecision {
@@ -442,6 +444,8 @@ export interface RelevanceSampleDoc {
   ai_label: RelevanceLabel | null;
   label: RelevanceLabel | null;
   source: "ai" | "lawyer" | "duplicate" | null;
+  /** Still carries the AI label it was sampled under (current rubric). */
+  in_pile: boolean;
 }
 
 export interface RelevanceSample {
@@ -449,6 +453,8 @@ export interface RelevanceSample {
   stratum: "relevant" | "irrelevant";
   population: number;
   created_at: string;
+  /** Drawn under an older rubric version; not used for estimates. */
+  stale: boolean;
   documents: RelevanceSampleDoc[];
 }
 
@@ -463,11 +469,13 @@ export interface ProportionEstimate {
 }
 
 export interface RelevanceMetrics {
+  /** AI piles are the current rubric's labels; needs_lawyer and awaiting_ai aren't produced yet. */
   counts: {
     ai_relevant: number;
     ai_uncertain: number;
     ai_irrelevant: number;
-    not_reviewed_by_ai: number;
+    needs_lawyer: number;
+    awaiting_ai: number;
     lawyer_decided: number;
   };
   precision: ProportionEstimate | null;
@@ -479,6 +487,8 @@ export interface RelevanceMetrics {
     estimated_found: number;
     estimated_missed: number;
   } | null;
+  /** Why recall isn't reported yet, when it isn't. */
+  recall_note: string | null;
   agreement: { decided: number; agreed: number; matrix: { ai: string; lawyer: string; count: number }[] };
   samples: RelevanceSample[];
 }

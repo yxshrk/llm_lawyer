@@ -24,7 +24,7 @@ def test_recall_combines_precision_elusion_and_resolved_reviews():
     # 100 AI-relevant at 90% precision = 90 found, plus 5 confirmed from the
     # needs-review pile; 1,000 AI-not-relevant at 1% elusion = 10 missed.
     r = estimate_recall(precision=Proportion(18, 20), elusion=Proportion(1, 100),
-                        ai_relevant=100, ai_irrelevant=1000, confirmed_from_review=5)
+                        ai_relevant=100, ai_irrelevant=1000, known_relevant=5)
     assert r.estimated_found == pytest.approx(95)
     assert r.estimated_missed == pytest.approx(10)
     assert r.value == pytest.approx(95 / 105)
@@ -41,3 +41,9 @@ def test_zero_elusion_still_has_an_honest_lower_bound():
                         ai_relevant=40, ai_irrelevant=2000)
     assert r.value == 1.0
     assert r.low < 0.5  # 50 clean samples can't rule out ~7% of 2,000 being relevant
+
+
+def test_no_relevant_documents_anywhere_is_not_full_recall():
+    # Nothing the AI called relevant held up and nothing was missed: 0/0.
+    assert estimate_recall(precision=Proportion(0, 10), elusion=Proportion(0, 10),
+                           ai_relevant=10, ai_irrelevant=10) is None
