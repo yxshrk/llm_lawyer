@@ -87,6 +87,12 @@ function validate(f: RubricForm): string | null {
 
 const input = "w-full border border-line rounded-md px-2 py-1.5 text-sm";
 
+/**
+ * Edit the case's relevance rubric: the issues (claims and defenses) every
+ * document is judged against, plus key people, the date range, case terms
+ * and what is not relevant. "Draft from memo" asks the AI for a starting
+ * point; saving creates a new version.
+ */
 export function RubricEditor({ caseId, onSaved }: { caseId: string; onSaved?: () => void }) {
   const [saved, setSaved] = useState<RubricVersion | null>(null);
   // Ids used by any saved version (the server also numbers drafts after them).

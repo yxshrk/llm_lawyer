@@ -12,7 +12,9 @@ from sqlalchemy.orm import aliased
 
 from llm_lawyer.db.models import Document, RelevanceRubric
 
-# A document the AI may (re)decide: anything a lawyer hasn't.
+# A document the AI may (re)decide: anything a lawyer hasn't. The IS NULL arm
+# matters: in SQL, NULL != 'lawyer' is NULL (not true), so never-reviewed
+# documents would otherwise be excluded.
 NOT_LAWYER_DECIDED = or_(
     Document.relevancy_source.is_(None), Document.relevancy_source != "lawyer"
 )
@@ -22,7 +24,7 @@ def in_production() -> ColumnElement[bool]:
     """SQL predicate on ``Document``: an own document that goes out, i.e. is
     relevant or shares an email family with a relevant document. The query
     form of :func:`production_status`, for privilege logs and bulk runs."""
-    sibling = aliased(Document)
+    sibling = aliased(Document)  # another member of the same email family
     family_relevant = exists().where(
         sibling.email_id == Document.email_id,
         sibling.production_type == "own",
@@ -44,6 +46,7 @@ def uuid_array(ids: Sequence[uuid.UUID]) -> BindParameter:
 
 
 async def latest_rubric(session: AsyncSession, case_id: uuid.UUID) -> RelevanceRubric | None:
+    """The case's current rubric: its highest saved version, or None."""
     return (
         await session.execute(
             select(RelevanceRubric)

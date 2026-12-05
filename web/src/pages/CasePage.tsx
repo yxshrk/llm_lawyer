@@ -113,6 +113,11 @@ export default function CasePage() {
     { id: "consolidated", label: "📑 Consolidated Case" },
   ];
 
+  /**
+   * Run the AI relevance review and stream results into the table and the
+   * activity log. "pending" reviews only documents not yet reviewed under
+   * the current rubric; "all" re-reviews everything except lawyer decisions.
+   */
   const runRelevancy = async (mode: "pending" | "all") => {
     if (!caseId) return;
     setAnyRunning(true);
@@ -178,6 +183,8 @@ export default function CasePage() {
     }
   };
 
+  /** Suggest redactions for every produced document (relevant, or in a
+   * relevant document's email family) that has none yet. */
   const runCaseRedactions = async () => {
     if (!caseId) return;
     setAnyRunning(true);
@@ -446,6 +453,11 @@ function DocRow({
   );
 }
 
+/**
+ * The lawyer's relevance decision on one document: pick the rubric issues it
+ * bears on, optionally give a reason, and mark it relevant or not. A reason
+ * given when overruling the AI is fed back to it as a precedent.
+ */
 function LawyerDecision({
   d,
   issues,
@@ -532,6 +544,7 @@ function LawyerDecision({
   );
 }
 
+/** The search facts that ordered the review queue (terms, people, date). */
 function SignalsLine({ s }: { s?: RelevanceSignals | null }) {
   if (!s) return null;
   const parts = [
@@ -550,12 +563,15 @@ function SignalsLine({ s }: { s?: RelevanceSignals | null }) {
   );
 }
 
+/** Display text for a stored label ("uncertain" is shown as "needs review"). */
 function relevanceText(label?: string | null): string {
   if (label === "uncertain") return "NEEDS REVIEW";
   if (label === "irrelevant") return "NOT RELEVANT";
   return (label ?? "").toUpperCase();
 }
 
+/** Label, issue chips, and flags for family production, duplicates and
+ * decisions made under an older rubric. */
 function RelevancyBadge({ d }: { d: CaseDocument }) {
   if (!d.relevancy_label) return <span className="text-[10px] text-muted">not reviewed</span>;
   const cls =

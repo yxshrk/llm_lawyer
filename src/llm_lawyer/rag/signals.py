@@ -144,6 +144,8 @@ _TERM_HITS = text(
 async def gather_signals(
     session: AsyncSession, doc_ids: Sequence[uuid.UUID], rubric: Rubric
 ) -> dict[uuid.UUID, Signals]:
+    """Signals for every document in ``doc_ids``, in a handful of queries
+    (one for headers, one for all terms, one per issue per embedding model)."""
     signals = {d: Signals() for d in doc_ids}
     if not doc_ids:
         return signals

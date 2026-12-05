@@ -45,6 +45,7 @@ Stratum = Literal["relevant", "irrelevant"]
 # Lawyer decisions
 # --------------------------------------------------------------------------
 class DecisionIn(BaseModel):
+    # A lawyer's decision is final, so "needs review" isn't an option.
     label: Literal["relevant", "irrelevant"]
     reason: str | None = Field(default=None, max_length=2000)
     issues: list[str] = Field(default_factory=list, max_length=25)
@@ -63,12 +64,14 @@ class DecisionOut(BaseModel):
 async def decide_relevance(
     document_id: uuid.UUID, body: DecisionIn, session: SessionDep
 ) -> DecisionOut:
+    """Record a lawyer's relevance decision on one of our documents."""
     doc = await session.get(Document, document_id)
     if doc is None:
         raise HTTPException(404, "Document not found")
     if doc.production_type != "own":
         raise HTTPException(409, "Relevance is decided for our own production only")
 
+    # Issues the lawyer names must be in the current rubric.
     rubric_row = await latest_rubric(session, doc.case_id)
     known = [i.id for i in Rubric.model_validate(rubric_row.content).issues] if rubric_row else []
     unknown = sorted(set(body.issues) - set(known))
@@ -77,8 +80,8 @@ async def decide_relevance(
     if body.label == "irrelevant" and body.issues:
         raise HTTPException(422, "A document that is not relevant bears on no issue")
 
-    previous = (doc.relevancy_label, doc.relevancy_source)
-    agrees = body.label == doc.relevancy_label
+    previous = (doc.relevancy_label, doc.relevancy_source)  # for the audit trail
+    agrees = body.label == doc.relevancy_label  # confirming, rather than overruling
     issues = [i for i in known if i in body.issues]
     if body.label == "relevant" and not issues and agrees:
         issues = list(doc.relevancy_issues or [])  # confirming: keep the AI's issues
@@ -86,7 +89,10 @@ async def decide_relevance(
     reasoning = body.reason or (doc.relevancy_reasoning if agrees else None)
     evidence = (doc.relevancy_evidence or []) if agrees and body.label == "relevant" else []
 
+    # relevancy_ai_label is deliberately left alone: it is what the AI said,
+    # and comparing it with the lawyer's label is how the review is measured.
     def apply(target: Document, *, source: str, basis: uuid.UUID | None) -> None:
+        """Write the decision onto a document (the one decided, or a duplicate)."""
         target.relevancy_label = body.label
         target.relevancy_score = None  # the AI's confidence was in its own label
         target.relevancy_source = source
@@ -113,7 +119,7 @@ async def decide_relevance(
             "reason": body.reason,
             "rubric_version": rubric_row.version if rubric_row else None,
         },
-        required=True,
+        required=True,  # fail closed: an unaudited decision is not saved
     )
 
     # Exact duplicates follow the lawyer, unless a lawyer decided them too.

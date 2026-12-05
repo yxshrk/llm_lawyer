@@ -68,16 +68,20 @@ from llm_lawyer.rag.signals import Signals, gather_signals
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["relevancy"])
 
-# Documents loaded (and their reviews in flight) at a time.
+# Documents loaded (and their reviews in flight) at a time. Bounds memory on
+# large cases; the LLM concurrency limit is separate (llm_max_concurrency).
 _PAGE_SIZE = 20
+
 
 @dataclass(frozen=True)
 class _Run:
+    """Everything fixed for the duration of one review run."""
+
     case_id: uuid.UUID
-    rubric_id: uuid.UUID
+    rubric_id: uuid.UUID  # the rubric version every decision in this run is made under
     rubric_version: int
     rubric: Rubric
-    system_prompt: str
+    system_prompt: str  # identical for every document, so it's prompt-cached
 
     @property
     def issue_order(self) -> list[str]:
@@ -85,12 +89,15 @@ class _Run:
 
 
 def _line(**event: Any) -> str:
+    """One NDJSON line of the response stream."""
     return json.dumps(event) + "\n"
 
 
 async def _documents_to_review(
     session: AsyncSession, case_id: uuid.UUID, rubric_id: uuid.UUID, mode: str
 ) -> list[uuid.UUID]:
+    """Own-production documents a lawyer hasn't decided; in "pending" mode,
+    only those not yet reviewed under the current rubric. Upload order."""
     stmt = select(Document.id).where(
         Document.case_id == case_id,
         Document.production_type == "own",
@@ -104,6 +111,7 @@ async def _documents_to_review(
 
 
 async def _titles(session: AsyncSession, ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str]:
+    """Document titles, for the stream events. Deleted documents are absent."""
     rows = await session.execute(
         select(Document.id, Document.title).where(Document.id == any_(uuid_array(ids)))
     )
@@ -143,6 +151,7 @@ class _Plan:
 
 
 async def _plan(session: AsyncSession, run: _Run, doc_ids: list[uuid.UUID]) -> _Plan:
+    """Group the run's documents by content hash so each text is read once."""
     shas = dict(
         (
             await session.execute(
@@ -151,7 +160,10 @@ async def _plan(session: AsyncSession, run: _Run, doc_ids: list[uuid.UUID]) -> _
         ).tuples().all()
     )
     in_run = set(doc_ids)
-    reusable: dict[str, uuid.UUID] = {}
+
+    # 1. Copies already decided outside this run: one decision per hash that
+    #    the run's copies can reuse without being read.
+    reusable: dict[str, uuid.UUID] = {}  # sha256 -> document whose decision to reuse
     wanted = {sha for sha in shas.values() if sha}
     if wanted:
         decided = await session.execute(
@@ -168,12 +180,16 @@ async def _plan(session: AsyncSession, run: _Run, doc_ids: list[uuid.UUID]) -> _
         )
         for doc_id, sha, source, rubric_id in decided:
             if doc_id in in_run or sha in reusable:
-                continue
+                continue  # being re-reviewed now, or the hash already has a source
+            # A lawyer's decision always holds; an AI one only if it was made
+            # under the current rubric (older ones are out of date).
             if source == "lawyer" or rubric_id == run.rubric_id:
                 reusable[sha] = doc_id
 
+    # 2. Everything else: read the first copy of each text, and have the
+    #    other copies follow it once it's decided.
     plan = _Plan([], {}, {})
-    first_copy: dict[str, uuid.UUID] = {}
+    first_copy: dict[str, uuid.UUID] = {}  # sha256 -> the copy that gets read
     for doc_id in doc_ids:  # upload order, so the earliest copy is the one read
         sha = shas.get(doc_id)
         if sha in reusable:
@@ -198,6 +214,9 @@ async def _save(
 ) -> bool:
     """Persist an AI decision unless, since the page was loaded, a lawyer has
     decided the document or it has been deleted."""
+    # A conditional UPDATE rather than load-modify-save: the WHERE clause
+    # re-checks "not decided by a lawyer" at the moment of writing, so a
+    # lawyer's decision made while the LLM was thinking always wins.
     result = await session.execute(
         update(Document)
         .where(Document.id == doc_id, NOT_LAWYER_DECIDED)
@@ -208,17 +227,19 @@ async def _save(
             relevancy_issues=decision.issues,
             relevancy_evidence=[e.as_dict() for e in decision.evidence],
             relevancy_source="ai",
-            relevancy_basis_id=None,
-            relevancy_ai_label=decision.label,
+            relevancy_basis_id=None,  # read directly, not copied from a duplicate
+            relevancy_ai_label=decision.label,  # kept even if a lawyer later overrules
             relevancy_signals=signals.as_dict() if signals else None,
             relevancy_rubric_id=run.rubric_id,
             relevancy_classified_at=datetime.now(UTC),
         )
         .execution_options(synchronize_session=False)
     )
-    if result.rowcount != 1:
+    if result.rowcount != 1:  # no row matched: lawyer-decided or deleted
         await session.rollback()
         return False
+    # The audit row records the whole decision, so the trail shows what the
+    # AI said and why even after the document's row is overwritten.
     await audit.log_event(
         session,
         action="relevancy_classified",
@@ -302,17 +323,26 @@ async def _copy(
 
 
 async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIterator[str]:
+    """The review run, as NDJSON lines:
+
+    1. plan exact duplicates (each text is read once);
+    2. hand out decisions that need no reading (copies of decided duplicates);
+    3. gather search signals and order the queue, likeliest-relevant first;
+    4. review page by page, concurrently, streaming each result as it lands.
+    """
     s = get_settings()
-    semaphore = asyncio.Semaphore(s.llm_max_concurrency)
-    counts: Counter[str] = Counter()
+    semaphore = asyncio.Semaphore(s.llm_max_concurrency)  # max LLM calls in flight
+    counts: Counter[str] = Counter()  # totals for the final "done" event
 
     async with new_session() as session:
+        # Steps 1 and 2: duplicates.
         plan = await _plan(session, run, doc_ids)
         titles = await _titles(session, doc_ids)
         yield _line(type="started", total=len(doc_ids), skipped=skipped,
                     duplicates=plan.duplicates, rubric_version=run.rubric_version)
 
         async def copies(targets: list[uuid.UUID], basis_id: uuid.UUID) -> AsyncIterator[str]:
+            """Copy ``basis_id``'s decision to each target and stream the result."""
             for target in targets:
                 base = {"type": "doc", "document_id": str(target), "title": titles.get(target)}
                 basis = await _copy(session, run, target, basis_id)
@@ -336,11 +366,13 @@ async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIte
             async for line in copies([target], basis_id):
                 yield line
 
+        # Step 3: signals decide the order of the queue, never a label.
         signals = await gather_signals(session, plan.review, run.rubric)
         # Likeliest-relevant first; ties keep upload order (sort is stable).
         queue = sorted(plan.review, key=lambda d: signals[d].priority, reverse=True)
 
         async def review(doc_id: uuid.UUID, windows: list[str]):
+            """Review one document; returns (id, number of windows, decision)."""
             decision = await review_document(
                 system_prompt=run.system_prompt,
                 title=titles.get(doc_id, ""),
@@ -351,6 +383,9 @@ async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIte
             )
             return doc_id, len(windows), decision
 
+        # Step 4: review. Each page's documents run concurrently (the
+        # semaphore caps LLM calls) and are saved and streamed in the order
+        # they finish, so the UI fills in live.
         for start in range(0, len(queue), _PAGE_SIZE):
             page = queue[start:start + _PAGE_SIZE]
             windows = await _load_windows(session, page, s.relevance_window_tokens)

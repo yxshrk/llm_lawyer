@@ -50,29 +50,41 @@ def _dedupe(values: list[str]) -> list[str]:
     return out
 
 
+# Field types: a search term or identifier, a de-duplicated list of them,
+# and a one-line "not relevant" category.
 Term = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Terms = Annotated[list[Term], AfterValidator(_dedupe)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 
 
 class Issue(BaseModel):
+    """One claim, defense or disputed fact a document can be relevant to."""
+
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    # Short stable id ("I1", "I2"…) that decisions refer to. Never reused for a
+    # different issue in a later version (see next_issue_number).
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,16}$")
     title: str = Field(min_length=1, max_length=200)
+    # What a document must show or discuss to be relevant to this issue.
     description: str = Field(default="", max_length=2000)
+    # Words that tend to signal the issue; also searched for (rag/signals.py).
     key_terms: Terms = Field(default_factory=list, max_length=30)
 
 
 class Person(BaseModel):
+    """A key person, matched against email headers (rag/signals.py)."""
+
     model_config = ConfigDict(str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=200)
-    identifiers: Terms = Field(default_factory=list, max_length=10)
+    identifiers: Terms = Field(default_factory=list, max_length=10)  # emails, usernames
     role: str | None = Field(default=None, max_length=200)
 
 
 class Rubric(BaseModel):
+    """The whole rubric, as saved by the lawyer (one version)."""
+
     model_config = ConfigDict(str_strip_whitespace=True)
 
     issues: list[Issue] = Field(min_length=1, max_length=MAX_ISSUES)
@@ -84,6 +96,7 @@ class Rubric(BaseModel):
 
     @model_validator(mode="after")
     def _consistent(self) -> Rubric:
+        """Checks that span fields: unique issue ids, a date range in order."""
         ids = [i.id for i in self.issues]
         if len(set(ids)) != len(ids):
             raise ValueError("issue ids must be unique")
@@ -91,16 +104,17 @@ class Rubric(BaseModel):
             raise ValueError("date_from is after date_to")
         return self
 
-    @property
-    def issue_ids(self) -> set[str]:
-        return {i.id for i in self.issues}
-
 
 class RubricDraftError(ValueError):
     """The model's draft had no usable issues."""
 
 
+# Lenient readers for the model's draft: they return something usable or
+# nothing, and never raise.
+
+
 def _strings(value: Any, *, limit: int, max_len: int = 120) -> list[str]:
+    """A list of non-empty, de-duplicated strings (a bare string counts as one)."""
     if isinstance(value, str):
         value = [value]
     if not isinstance(value, list):
@@ -110,10 +124,12 @@ def _strings(value: Any, *, limit: int, max_len: int = 120) -> list[str]:
 
 
 def _text(value: Any, max_len: int) -> str:
+    """A trimmed string, or "" for anything that isn't text or a number."""
     return str(value).strip()[:max_len] if isinstance(value, (str, int, float)) else ""
 
 
 def _iso_date(value: Any) -> date | None:
+    """A date from "YYYY-MM-DD" (a trailing time is ignored), else None."""
     if not isinstance(value, str):
         return None
     try:
@@ -141,10 +157,11 @@ def parse_rubric_draft(response_text: str, *, first_id: int = 1) -> Rubric:
     """
     data = extract_json(response_text)
     if isinstance(data, dict) and isinstance(data.get("rubric"), dict):
-        data = data["rubric"]
+        data = data["rubric"]  # some models wrap the object: {"rubric": {...}}
     if not isinstance(data, dict):
         raise RubricDraftError("draft is not a JSON object")
 
+    # Issues: every one needs a title; ids are numbered here, in order.
     issues: list[Issue] = []
     for item in data.get("issues") or []:
         if not isinstance(item, dict):
@@ -165,6 +182,7 @@ def parse_rubric_draft(response_text: str, *, first_id: int = 1) -> Rubric:
     if not issues:
         raise RubricDraftError("draft has no issues")
 
+    # People: a bare name is accepted; identifiers may come under other keys.
     people: list[Person] = []
     for item in data.get("key_people") or []:
         if isinstance(item, str):
