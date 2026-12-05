@@ -272,8 +272,9 @@ Rules:
 """
 
 
-RELEVANCY_SYSTEM = """You are a senior eDiscovery attorney deciding whether a
-document is RESPONSIVE to the case below.
+RELEVANCE_REVIEW_SYSTEM = """You are a first-pass document reviewer in civil
+discovery. For ONE document, decide whether it is relevant to the case: whether
+its content bears on any issue in the rubric below (a party's claim or defense).
 
 ### Case summary
 {case_summary}
@@ -281,36 +282,30 @@ document is RESPONSIVE to the case below.
 ### Parties
 {parties}
 
-### Jurisdiction
-{jurisdiction}
+### Relevance rubric
+{rubric}
 
-### Key legal issues
-{key_legal_issues}
+How to decide:
+- "relevant": the content bears on at least one issue, whether it helps or
+  hurts our client. One passage is enough. Name the issue ids and quote the
+  passage(s) that show it.
+- "irrelevant": nothing in the document bears on any issue.
+- "uncertain": it might bear on an issue but the document alone doesn't
+  settle it (an unexplained code name, a cut-off thread). A lawyer will decide.
+- Judge the CONTENT. Who sent or received it, and when, is context, not
+  relevance: a key person's personal email is irrelevant unless what it says
+  bears on an issue. The same goes for documents in the "Not relevant" list.
+- Quotes must be copied verbatim from the document, under 40 words each.
+  Never paraphrase inside a quote.
+- If the document is one part of a longer document, judge only this part.
 
-### Key custodians
-{key_custodians}
-
-### Key date range
-{key_date_range}
-
-### Custom rules
-{custom_rules}
-
-You are given the top passages from a document (ranked by semantic similarity
-to the case context) and the document's retrieval score (cosine similarity,
-0.0–1.0). Decide whether the document is:
-  - RELEVANT: clearly responsive to the case
-  - UNCERTAIN: possibly responsive but unclear from the excerpts — lawyer must review
-  - IRRELEVANT: clearly not responsive
-
-Return ONLY a JSON object with this shape:
-{{"label": "relevant" | "uncertain" | "irrelevant",
-  "confidence": 0.0–1.0 (how certain you are in the label, based on how
-    direct the match is — 0.95 for docs with smoking-gun references to
-    named custodians, parties, or case-specific terms; 0.55 for docs
-    that merely touch the topic; 0.10 for docs that are clearly off-
-    topic),
-  "reasoning": "one or two sentences citing specific excerpt content"}}
+Return ONLY a JSON object:
+{{"label": "relevant" | "irrelevant" | "uncertain",
+  "issues": ["I1"],
+  "evidence": [{{"quote": "verbatim text from the document", "issue": "I1"}}],
+  "reasoning": "one or two sentences a lawyer can check against the quotes",
+  "confidence": 0.0-1.0}}
+Use [] for issues and evidence when the label is "irrelevant".
 """
 
 

@@ -18,7 +18,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from llm_lawyer.db.models import AuditEvent, Case
+from llm_lawyer.db.models import AuditEvent, Case, Chunk, Document
 from llm_lawyer.db.session import get_engine, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm.client import ChatResult
@@ -157,3 +157,184 @@ async def test_invalid_rubric_is_rejected(api, case_id):
     inverted = {**RUBRIC, "date_from": "1995-10-25", "date_to": "1995-10-15"}
     assert (await api.put(f"/cases/{case_id}/rubric", json=inverted)).status_code == 422
     assert (await api.put(f"/cases/{uuid.uuid4()}/rubric", json=RUBRIC)).status_code == 404
+
+
+# --------------------------------------------------------------------------
+# Review
+# --------------------------------------------------------------------------
+TRANSFER = "Move the Da Vinci proceeds through the Gibson account before Friday."
+VACATION = "Margo, the Hawaii villa is booked for the 20th. Bring sunscreen!"
+AMBIGUOUS = "Re: the package. Same place as last time."
+
+
+def review_by_content(messages: list[dict]) -> str:
+    """A reviewer that decides on what the document says."""
+    user = messages[-1]["content"]
+    if "Da Vinci" in user:
+        return json.dumps({
+            "label": "relevant", "issues": ["I1"], "confidence": 0.92,
+            "evidence": [{"quote": "Move the Da Vinci proceeds through the Gibson account",
+                          "issue": "I1"}],
+            "reasoning": "Plans moving the diverted funds."})
+    if "Hawaii" in user:
+        return json.dumps({"label": "irrelevant", "issues": [], "evidence": [],
+                           "reasoning": "Personal vacation plans.", "confidence": 0.95})
+    return json.dumps({"label": "uncertain", "issues": ["I1"], "evidence": [],
+                       "reasoning": "Unexplained 'package'.", "confidence": 0.4})
+
+
+async def _doc(case_id: str, title: str, *chunks: str, production_type: str = "own") -> str:
+    async with new_session() as s:
+        doc = Document(case_id=uuid.UUID(case_id), title=title, source_type="email",
+                       storage_path=f"email/{uuid.uuid4()}", production_type=production_type)
+        s.add(doc)
+        await s.flush()
+        for i, text in enumerate(chunks):
+            s.add(Chunk(document_id=doc.id, ordinal=i, page=0, text=text, token_count=20))
+        await s.commit()
+        return str(doc.id)
+
+
+async def _review(api, case_id: str, **params) -> list[dict]:
+    async with api.stream("POST", f"/cases/{case_id}/relevancy/stream", params=params) as r:
+        assert r.status_code == 200, await r.aread()
+        return [json.loads(line) async for line in r.aiter_lines() if line]
+
+
+def _docs(events: list[dict]) -> dict[str, dict]:
+    return {e["title"]: e for e in events if e["type"] == "doc"}
+
+
+async def _listed(api, case_id: str) -> dict[str, dict]:
+    return {d["title"]: d for d in (await api.get(f"/cases/{case_id}/documents")).json()}
+
+
+async def test_review_needs_a_saved_rubric(api, case_id):
+    r = await api.post(f"/cases/{case_id}/relevancy/stream")
+    assert r.status_code == 409 and "rubric" in r.text
+    assert (await api.post(f"/cases/{uuid.uuid4()}/relevancy/stream")).status_code == 404
+
+
+async def test_every_own_document_is_decided_on_its_content(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    await _doc(case_id, "transfer", TRANSFER)
+    await _doc(case_id, "vacation", VACATION)
+    await _doc(case_id, "package", AMBIGUOUS)
+    await _doc(case_id, "doj", TRANSFER, production_type="opposing")
+    llm.reply = review_by_content
+
+    events = await _review(api, case_id)
+    assert events[0] == {"type": "started", "total": 3, "skipped": 0, "rubric_version": 1}
+    assert events[-1] == {"type": "done", "total": 3, "relevant": 1, "irrelevant": 1,
+                          "uncertain": 1}
+    docs = _docs(events)
+    assert set(docs) == {"transfer", "vacation", "package"}  # opposing side not reviewed
+    assert docs["transfer"]["issues"] == ["I1"]
+    assert docs["transfer"]["evidence"] == [
+        {"quote": "Move the Da Vinci proceeds through the Gibson account", "issue": "I1"}]
+
+    # One system prompt for the whole run (prompt-cache friendly), carrying the rubric.
+    systems = {m[0]["content"] for m in llm.calls}
+    assert len(systems) == 1 and "[I1] Diversion of funds" in systems.pop()
+
+    listed = await _listed(api, case_id)
+    assert listed["transfer"]["relevancy_label"] == "relevant"
+    assert listed["transfer"]["relevancy_score"] == 0.92
+    assert listed["transfer"]["relevancy_source"] == "ai"
+    assert listed["transfer"]["relevancy_stale"] is False
+    assert listed["vacation"]["relevancy_label"] == "irrelevant"
+    assert listed["vacation"]["relevancy_evidence"] == []
+    assert listed["doj"]["relevancy_label"] is None
+    assert (await _actions(case_id)).count("relevancy_classified") == 3
+
+
+async def test_reruns_review_only_what_is_pending(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    await _doc(case_id, "transfer", TRANSFER)
+    llm.reply = review_by_content
+    await _review(api, case_id)
+
+    again = await _review(api, case_id)
+    assert again[0]["total"] == 0 and again[0]["skipped"] == 1
+
+    # A new rubric version makes earlier AI decisions stale.
+    await api.put(f"/cases/{case_id}/rubric", json={**RUBRIC, "key_terms": ["Gibson", "Plague"]})
+    assert (await _listed(api, case_id))["transfer"]["relevancy_stale"] is True
+    after_edit = await _review(api, case_id)
+    assert after_edit[0]["total"] == 1 and after_edit[0]["rubric_version"] == 2
+
+    everything = await _review(api, case_id, mode="all")
+    assert everything[0]["total"] == 1
+
+
+async def test_invented_evidence_is_not_trusted(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    await _doc(case_id, "vacation", VACATION)
+    llm.reply = lambda m: json.dumps({
+        "label": "relevant", "issues": ["I1"],
+        "evidence": [{"quote": "wire the $25.1M to Zurich", "issue": "I1"}]})
+
+    [doc] = _docs(await _review(api, case_id)).values()
+    assert doc["label"] == "uncertain" and doc["evidence"] == []
+    async with new_session() as s:
+        meta = (await s.execute(
+            select(AuditEvent.event_metadata).where(AuditEvent.action == "relevancy_classified",
+                                                   AuditEvent.case_id == uuid.UUID(case_id))
+        )).scalar_one()
+    assert meta["rejected_quotes"] == 1 and meta["rubric_version"] == 1
+
+
+async def test_a_failed_review_records_nothing_and_is_retried(api, llm, case_id):
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    await _doc(case_id, "transfer", TRANSFER)
+
+    def down(messages):
+        raise RuntimeError("all providers down")
+
+    llm.reply = down
+    events = await _review(api, case_id)
+    assert _docs(events)["transfer"]["error"].startswith("LLM unavailable")
+    assert events[-1]["failed"] == 1
+    assert (await _listed(api, case_id))["transfer"]["relevancy_label"] is None
+
+    llm.reply = review_by_content
+    assert _docs(await _review(api, case_id))["transfer"]["label"] == "relevant"
+
+
+async def test_long_documents_are_read_in_full(api, llm, case_id, monkeypatch):
+    monkeypatch.setenv("RELEVANCE_WINDOW_TOKENS", "30")
+    from llm_lawyer.config import get_settings
+
+    get_settings.cache_clear()
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    # The relevant passage is on the last of three chunks (20 tokens each).
+    await _doc(case_id, "report", "Quarterly numbers.", "Office move.", TRANSFER)
+    llm.reply = lambda m: (review_by_content(m) if "Da Vinci" in m[-1]["content"]
+                           else json.dumps({"label": "irrelevant"}))
+
+    [doc] = _docs(await _review(api, case_id)).values()
+    assert doc["label"] == "relevant" and doc["parts"] == 3
+    assert len(llm.calls) == 3
+
+
+async def test_lawyer_decisions_are_never_overwritten(api, llm, case_id):
+    from llm_lawyer.api.routes import relevancy
+    from llm_lawyer.pipelines.relevance import Decision
+
+    await api.put(f"/cases/{case_id}/rubric", json=RUBRIC)
+    decided = await _doc(case_id, "decided", TRANSFER)
+    async with new_session() as s:
+        doc = await s.get(Document, uuid.UUID(decided))
+        doc.relevancy_label, doc.relevancy_source = "irrelevant", "lawyer"
+        await s.commit()
+
+    llm.reply = review_by_content
+    events = await _review(api, case_id, mode="all")
+    assert events[0]["total"] == 0 and events[0]["skipped"] == 1
+
+    # And if the lawyer decides while a run is in flight, the run backs off.
+    run = relevancy._Run(uuid.UUID(case_id), uuid.uuid4(), 1, ["I1"], "S")
+    async with new_session() as s:
+        saved = await relevancy._save(s, run, uuid.UUID(decided), Decision("relevant"), 1)
+    assert saved is False
+    assert (await _listed(api, case_id))["decided"]["relevancy_label"] == "irrelevant"

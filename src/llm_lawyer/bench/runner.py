@@ -42,7 +42,9 @@ async def run_benchmark() -> tuple[list[scorers.Check], dict]:
         _log(f"ingested {len(doc_by_path)} own documents")
 
         # --- relevancy -----------------------------------------------------
-        _log("running relevancy filter…")
+        rubric = await h.adopt_drafted_rubric()
+        _log(f"relevance rubric drafted: {len(rubric['issues'])} issues")
+        _log("running relevance review…")
         rel = await h.run_relevancy()  # doc_id -> {label,...}
         predicted = {
             path: rel.get(did, {}).get("label")

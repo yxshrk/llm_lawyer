@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from llm_lawyer.api.routes.rubric import latest_rubric
 from llm_lawyer.db.models import Case, Document, Memory
 from llm_lawyer.db.session import SessionDep
 
@@ -186,6 +187,7 @@ async def list_case_documents(
     if production_type is not None:
         stmt = stmt.where(Document.production_type == production_type)
     rows = (await session.execute(stmt)).scalars().all()
+    current = await latest_rubric(session, case_id)
     return [
         {
             "id": str(d.id),
@@ -198,6 +200,14 @@ async def list_case_documents(
             "relevancy_label": d.relevancy_label,
             "relevancy_score": d.relevancy_score,
             "relevancy_reasoning": d.relevancy_reasoning,
+            "relevancy_issues": d.relevancy_issues or [],
+            "relevancy_evidence": d.relevancy_evidence or [],
+            "relevancy_source": d.relevancy_source,
+            # An AI decision made under an older rubric version (or none).
+            "relevancy_stale": (
+                d.relevancy_source == "ai"
+                and (current is None or d.relevancy_rubric_id != current.id)
+            ),
             "relevancy_classified_at": (
                 d.relevancy_classified_at.isoformat() if d.relevancy_classified_at else None
             ),

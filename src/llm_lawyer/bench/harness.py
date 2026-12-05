@@ -146,17 +146,30 @@ class AppHarness:
         return email_id, doc_id
 
     # --- pipelines --------------------------------------------------------
+    async def adopt_drafted_rubric(self) -> dict:
+        """Draft the relevance rubric from the memo and save it unedited: the
+        benchmark measures the pipeline as a lawyer who accepts the draft
+        would get it."""
+        r = await self.c.post(f"/cases/{self.case_id}/rubric/draft")
+        r.raise_for_status()
+        rubric = r.json()["rubric"]
+        saved = await self.c.put(f"/cases/{self.case_id}/rubric", json=rubric)
+        saved.raise_for_status()
+        return rubric
+
     async def run_relevancy(self) -> dict[str, dict]:
         events = await self._ndjson(
-            "POST", f"/cases/{self.case_id}/relevancy/stream"
+            "POST", f"/cases/{self.case_id}/relevancy/stream?mode=all"
         )
         out: dict[str, dict] = {}
         for ev in events:
             if ev.get("type") == "doc":
                 out[ev["document_id"]] = {
                     "label": ev.get("label"),
-                    "score": ev.get("score"),
+                    "confidence": ev.get("confidence"),
+                    "issues": ev.get("issues", []),
                     "title": ev.get("title"),
+                    "error": ev.get("error"),
                 }
         return out
 

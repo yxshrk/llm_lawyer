@@ -47,7 +47,9 @@ async def test_full_pipeline_smoke(require_live):
         _, _ = await h.ingest(waiver, "own")
         assert pii_doc and golf_doc, "emails must materialise as documents"
 
-        # --- relevancy ---
+        # --- relevance review against the drafted rubric ---
+        rubric = await h.adopt_drafted_rubric()
+        assert rubric["issues"], "the memo should yield at least one issue"
         rel = await h.run_relevancy()
         assert pii_doc in rel, "PII email should be classified"
         assert rel[pii_doc]["label"] in {"relevant", "uncertain"}

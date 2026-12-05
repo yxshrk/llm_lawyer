@@ -164,9 +164,17 @@ class Document(Base):
     production_type: Mapped[str] = mapped_column(
         String(16), nullable=False, default="own", server_default="own"
     )
+    # Relevance review (pipelines/relevance.py). ``relevancy_score`` is the
+    # reviewer's confidence in the label, not a similarity score.
     relevancy_label: Mapped[str | None] = mapped_column(String(32))
     relevancy_score: Mapped[float | None] = mapped_column()
     relevancy_reasoning: Mapped[str | None] = mapped_column(Text)
+    relevancy_issues: Mapped[list | None] = mapped_column(JSONB)  # rubric issue ids
+    relevancy_evidence: Mapped[list | None] = mapped_column(JSONB)  # [{quote, issue}], verified
+    relevancy_source: Mapped[str | None] = mapped_column(String(16))  # who decided: ai | lawyer
+    relevancy_rubric_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("relevance_rubrics.id", ondelete="SET NULL")
+    )
     relevancy_classified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )

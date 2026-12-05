@@ -70,6 +70,13 @@ export interface Document {
   last_opened_at?: string | null;
 }
 
+export type RelevanceLabel = "relevant" | "uncertain" | "irrelevant";
+
+export interface RelevanceEvidence {
+  quote: string;
+  issue: string | null;
+}
+
 export interface CaseDocument {
   id: UUID;
   title: string;
@@ -78,9 +85,15 @@ export interface CaseDocument {
   production_type?: "own" | "opposing";
   page_count: number | null;
   email_id?: string | null;
-  relevancy_label?: "relevant" | "uncertain" | "irrelevant" | null;
+  relevancy_label?: RelevanceLabel | null;
+  /** The reviewer's confidence in the label (0-1), not a similarity score. */
   relevancy_score?: number | null;
   relevancy_reasoning?: string | null;
+  relevancy_issues?: string[];
+  relevancy_evidence?: RelevanceEvidence[];
+  relevancy_source?: "ai" | "lawyer" | null;
+  /** An AI decision made under an older rubric version. */
+  relevancy_stale?: boolean;
   created_at: string | null;
   last_opened_at: string | null;
 }
@@ -290,13 +303,39 @@ export type StreamEvent =
   | { type: "gap"; gap: OpposingGap }
   | WebResult
   | { type: "web_query"; query: string; note?: string }
-  | { type: "doc"; document_id: string; title: string; label: string; score: number; reasoning: string }
   | { type: "inconsistency_scan"; pairs: number }
   | { type: "done"; total?: number; challenges?: number; gaps?: number; run_id?: string }
   | { type: "error"; message: string };
 
 // Two pipelines emit a "challenge" event with different payloads, so each
 // stream gets its own union and `ev.type === "challenge"` narrows correctly.
+export type RelevanceStreamEvent =
+  | { type: "started"; total: number; skipped: number; rubric_version: number }
+  | {
+      type: "doc";
+      document_id: string;
+      title: string;
+      label?: RelevanceLabel;
+      confidence?: number | null;
+      issues?: string[];
+      evidence?: RelevanceEvidence[];
+      reasoning?: string;
+      parts?: number;
+      /** Set when the document could not be reviewed; nothing was recorded. */
+      error?: string;
+      /** Set when a lawyer decided (or deleted) the document mid-run. */
+      skipped?: string;
+    }
+  | {
+      type: "done";
+      total: number;
+      relevant?: number;
+      uncertain?: number;
+      irrelevant?: number;
+      failed?: number;
+      skipped?: number;
+    };
+
 export type QaStreamEvent = StreamEvent | { type: "challenge"; challenge: RedactionChallenge };
 export type OpposingStreamEvent = StreamEvent | { type: "challenge"; challenge: OpposingChallenge };
 
@@ -467,11 +506,11 @@ export const api = {
     ),
 
   // Relevancy filtering (streaming)
-  streamRelevancy: (caseId: UUID, signal?: AbortSignal) =>
-    ndjsonStream(`${BASE_URL}/cases/${caseId}/relevancy/stream`, {
-      method: "POST",
-      signal,
-    }),
+  streamRelevancy: (caseId: UUID, mode: "pending" | "all" = "pending", signal?: AbortSignal) =>
+    ndjsonStream<RelevanceStreamEvent>(
+      `${BASE_URL}/cases/${caseId}/relevancy/stream?mode=${mode}`,
+      { method: "POST", signal },
+    ),
 
   // Audit trail
   listAudit: (caseId: UUID) => request<AuditEvent[]>(`/cases/${caseId}/audit`),

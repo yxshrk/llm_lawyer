@@ -103,40 +103,63 @@ export default function CasePage() {
     { id: "consolidated", label: "📑 Consolidated Case" },
   ];
 
-  const runRelevancy = async () => {
+  const runRelevancy = async (mode: "pending" | "all") => {
     if (!caseId) return;
     setAnyRunning(true);
-    pushEvent({ kind: "info", label: "Relevancy filter starting", badge: "REL" });
+    pushEvent({ kind: "info", label: "Relevance review starting", badge: "REL" });
     try {
-      for await (const ev of api.streamRelevancy(caseId)) {
+      for await (const ev of api.streamRelevancy(caseId, mode)) {
         if (ev.type === "started") {
           pushEvent({
             kind: "info",
-            label: "Query embedded (case memory)",
-            detail: ev.query_preview,
-            badge: "REL",
-          });
-        } else if (ev.type === "stage") {
-          pushEvent({
-            kind: "stage",
-            label: `Stage: ${ev.stage}${ev.doc_count != null ? ` (${ev.doc_count} docs)` : ""}`,
+            label: `Reviewing ${ev.total} document(s) against rubric v${ev.rubric_version}`,
+            detail: ev.skipped ? `${ev.skipped} already up to date or decided by a lawyer` : undefined,
             badge: "REL",
           });
         } else if (ev.type === "doc") {
+          if (ev.error || ev.skipped) {
+            pushEvent({
+              kind: ev.error ? "error" : "info",
+              label: `${ev.title}: ${ev.error ?? ev.skipped}`,
+              badge: "REL",
+            });
+            continue;
+          }
+          // Fill the table in as decisions arrive.
+          setDocs((prev) =>
+            prev.map((d) =>
+              d.id === ev.document_id
+                ? {
+                    ...d,
+                    relevancy_label: ev.label,
+                    relevancy_score: ev.confidence,
+                    relevancy_reasoning: ev.reasoning,
+                    relevancy_issues: ev.issues,
+                    relevancy_evidence: ev.evidence,
+                    relevancy_source: "ai",
+                    relevancy_stale: false,
+                  }
+                : d,
+            ),
+          );
           pushEvent({
             kind: "result",
-            label: `[${ev.label.toUpperCase()}] ${ev.score.toFixed(2)} · ${ev.title}`,
+            label: `[${relevanceText(ev.label)}] ${ev.title}${ev.issues?.length ? ` · ${ev.issues.join(", ")}` : ""}`,
             detail: ev.reasoning,
             badge: "REL",
           });
         } else if (ev.type === "done") {
-          pushEvent({ kind: "done", label: `Relevancy done (${ev.total ?? 0} docs)`, badge: "REL" });
-        } else if (ev.type === "error") {
-          pushEvent({ kind: "error", label: ev.message, badge: "REL" });
+          const parts = [
+            `${ev.relevant ?? 0} relevant`,
+            `${ev.uncertain ?? 0} need review`,
+            `${ev.irrelevant ?? 0} not relevant`,
+            ...(ev.failed ? [`${ev.failed} failed`] : []),
+          ];
+          pushEvent({ kind: "done", label: `Relevance review done: ${parts.join(", ")}`, badge: "REL" });
         }
       }
     } catch (e: unknown) {
-      pushEvent({ kind: "error", label: errorMessage(e, "Relevancy stream failed"), badge: "REL" });
+      pushEvent({ kind: "error", label: errorMessage(e, "Relevance review failed"), badge: "REL" });
     } finally {
       setAnyRunning(false);
       await refresh();
@@ -291,12 +314,12 @@ function DocRow({
         <td className="px-4 py-2 text-muted align-top">{d.author || "—"}</td>
         <td className="px-4 py-2 align-top">
           <div className="flex items-center gap-2">
-            <RelevancyBadge label={d.relevancy_label} score={d.relevancy_score} />
+            <RelevancyBadge d={d} />
             {hasReason && (
               <button
                 onClick={() => setExpanded((v) => !v)}
                 className="text-[10px] text-accent hover:underline"
-                title={expanded ? "Hide reasoning" : "Show LLM reasoning"}
+                title={expanded ? "Hide reasoning" : "Show reasoning and quoted evidence"}
               >
                 {expanded ? "− why" : "+ why"}
               </button>
@@ -321,10 +344,22 @@ function DocRow({
           <td colSpan={7} className="px-4 pb-3 bg-stone-50">
             <div className="text-xs border-l-4 border-accent bg-white rounded p-3 text-stone-700">
               <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
-                LLM reasoning · classified{" "}
-                {d.relevancy_score != null && <>· {d.relevancy_score.toFixed(2)} similarity</>}
+                {d.relevancy_source === "lawyer" ? "Lawyer decision" : "AI reviewer"}
+                {d.relevancy_score != null && <> · {Math.round(d.relevancy_score * 100)}% confident</>}
               </div>
               {d.relevancy_reasoning}
+              {!!d.relevancy_evidence?.length && (
+                <ul className="mt-2 space-y-1">
+                  {d.relevancy_evidence.map((ev, j) => (
+                    <li key={j} className="pl-2 border-l-2 border-stone-200">
+                      {ev.issue && (
+                        <span className="font-mono text-[10px] text-sky-800 mr-1">{ev.issue}</span>
+                      )}
+                      <q className="italic">{ev.quote}</q>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </td>
         </tr>
@@ -333,18 +368,38 @@ function DocRow({
   );
 }
 
-function RelevancyBadge({ label, score }: { label?: string | null; score?: number | null }) {
-  if (!label) return <span className="text-[10px] text-muted">unclassified</span>;
+function relevanceText(label?: string | null): string {
+  if (label === "uncertain") return "NEEDS REVIEW";
+  if (label === "irrelevant") return "NOT RELEVANT";
+  return (label ?? "").toUpperCase();
+}
+
+function RelevancyBadge({ d }: { d: CaseDocument }) {
+  if (!d.relevancy_label) return <span className="text-[10px] text-muted">not reviewed</span>;
   const cls =
-    label === "relevant"
+    d.relevancy_label === "relevant"
       ? "bg-emerald-100 text-emerald-800"
-      : label === "uncertain"
+      : d.relevancy_label === "uncertain"
       ? "bg-amber-100 text-amber-800"
       : "bg-stone-200 text-stone-600";
   return (
-    <span className={cn("px-2 py-0.5 text-[10px] font-semibold rounded", cls)}>
-      {label.toUpperCase()}
-      {score != null && <span className="ml-1 opacity-70">{score.toFixed(2)}</span>}
+    <span className="inline-flex items-center gap-1 flex-wrap">
+      <span className={cn("px-2 py-0.5 text-[10px] font-semibold rounded", cls)}>
+        {relevanceText(d.relevancy_label)}
+      </span>
+      {d.relevancy_issues?.map((id) => (
+        <span
+          key={id}
+          className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-sky-50 text-sky-800 border border-sky-200"
+        >
+          {id}
+        </span>
+      ))}
+      {d.relevancy_stale && (
+        <span className="text-[10px] text-amber-700" title="Decided under an older rubric version">
+          · outdated
+        </span>
+      )}
     </span>
   );
 }
@@ -439,7 +494,7 @@ function PipelineTab({
   emails: Email[];
   onUploadClick: () => void;
   onChanged: () => void;
-  onRunRelevancy?: () => void;
+  onRunRelevancy?: (mode: "pending" | "all") => void;
 }) {
   const [sub, setSub] = useState<PipelineSub>("documents");
   const isOpposing = side === "opposing";
@@ -516,7 +571,7 @@ function DocumentsTable({
   docs: CaseDocument[];
   side: ProductionType;
   onUploadClick: () => void;
-  onRunRelevancy?: () => void;
+  onRunRelevancy?: (mode: "pending" | "all") => void;
 }) {
   return (
     <div>
@@ -528,13 +583,22 @@ function DocumentsTable({
           + Upload {side === "opposing" ? "Opposing Counsel " : ""}PDF or DOCX
         </button>
         {side === "own" && onRunRelevancy && docs.length > 0 && (
-          <button
-            onClick={onRunRelevancy}
-            className="px-4 py-2 bg-emerald-600 text-white text-sm rounded-md"
-            title="Embed case context, rank docs by relevance, tag irrelevant ones to skip redaction"
-          >
-            🎯 Run Relevancy Filter
-          </button>
+          <>
+            <button
+              onClick={() => onRunRelevancy("pending")}
+              className="px-4 py-2 bg-emerald-600 text-white text-sm rounded-md"
+              title="Review documents not yet reviewed (or reviewed under an older rubric) against the case's relevance rubric"
+            >
+              🎯 Review relevance
+            </button>
+            <button
+              onClick={() => onRunRelevancy("all")}
+              className="px-3 py-2 text-xs border border-line rounded-md"
+              title="Review every document again. Lawyer decisions are kept."
+            >
+              Re-review all
+            </button>
+          </>
         )}
         <span className="text-xs text-muted">
           Ingests, chunks, embeds, and labels as <b>{side}</b> production.
@@ -553,7 +617,7 @@ function DocumentsTable({
                 <th className="px-4 py-2">Title</th>
                 <th className="px-4 py-2">Type</th>
                 <th className="px-4 py-2">Author</th>
-                <th className="px-4 py-2">Relevancy</th>
+                <th className="px-4 py-2">Relevance</th>
                 <th className="px-4 py-2">Uploaded</th>
                 <th className="px-2 py-2 w-8"></th>
               </tr>

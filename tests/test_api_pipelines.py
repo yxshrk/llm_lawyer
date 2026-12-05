@@ -62,8 +62,11 @@ def scripted_llm(messages: list[dict]) -> str:
     if "aggressive federal judge" in system:
         return json.dumps({"challenge_question": "Why redact this?", "suggested_answer": "PII.",
                            "legal_basis": "FRCP 5.2", "risk_flag": ""})
-    if "RESPONSIVE" in system:
-        return json.dumps({"label": "relevant", "confidence": 0.9, "reasoning": "Mentions the breach."})
+    if "first-pass document reviewer" in system:
+        return json.dumps({"label": "relevant", "issues": ["I1"], "confidence": 0.9,
+                           "evidence": [{"quote": "Incident report on the October breach",
+                                         "issue": "I1"}],
+                           "reasoning": "Reports the breach."})
     if "litigation strategist" in system:
         return json.dumps({"strengths": [{"point": "Timeline", "detail": "Clear.", "citations": [0],
                                           "confidence": 0.8}], "weaknesses": []})
@@ -167,10 +170,13 @@ async def _run_flow(api, cid: str) -> None:
     assert len(opposing) == 1
     opp_id = opposing[0]["id"]
 
-    # --- relevancy (own docs only) ---
+    # --- relevance review against the saved rubric (own docs only) ---
+    rubric = {"issues": [{"id": "I1", "title": "The October breach"}]}
+    assert (await api.put(f"/cases/{cid}/rubric", json=rubric)).status_code == 200
     rel = await _ndjson(api, f"/cases/{cid}/relevancy/stream")
     scored = [e for e in rel if e["type"] == "doc"]
     assert [e["document_id"] for e in scored] == [doc_id] and scored[0]["label"] == "relevant"
+    assert scored[0]["evidence"][0]["quote"] == "Incident report on the October breach"
 
     # --- redactions: stream, verify, accept ---
     events = await _ndjson(api, f"/documents/{doc_id}/redactions/stream")

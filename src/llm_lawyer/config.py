@@ -68,9 +68,9 @@ class Settings(BaseSettings):
     # Web search for opposing counsel case research
     tavily_api_key: str = Field(default="")
 
-    # Relevancy thresholds (cosine similarity-based)
-    relevancy_high_threshold: float = 0.55
-    relevancy_low_threshold: float = 0.30
+    # Relevance review reads whole documents; longer ones are split into
+    # consecutive windows of about this many tokens, each its own LLM call.
+    relevance_window_tokens: int = 6000
 
     # RAG
     # These are the live chunker defaults — ``chunk_blocks()`` resolves its
