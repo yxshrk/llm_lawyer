@@ -59,6 +59,10 @@ async def test_full_pipeline_smoke(require_live):
             "uncertain",
         }, "golf invite must not be classified relevant"
 
+        # --- the lawyer resolves "needs review"; only produced docs are redacted ---
+        if rel[pii_doc]["label"] == "uncertain":
+            await h.decide_relevance(pii_doc, "relevant")
+
         # --- our redactions: PII must be caught ---
         reds = await h.run_redactions(pii_doc)
         assert reds, "PII email must yield at least one redaction"

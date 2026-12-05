@@ -640,3 +640,85 @@ async def test_samples_and_metrics(api, llm, case_id):
 async def test_sampling_an_empty_pile_is_a_conflict(api, case_id):
     r = await api.post(f"/cases/{case_id}/relevancy/samples", json={"stratum": "relevant"})
     assert r.status_code == 409
+
+
+# --------------------------------------------------------------------------
+# Relevance gates redaction
+# --------------------------------------------------------------------------
+SSN_TEXT = "Wire details for Friday. SSN on file: 412-67-3901."
+
+
+def redact_ssn(messages: list[dict]) -> str:
+    if "Identify spans" not in messages[0]["content"]:
+        raise AssertionError("expected a redaction prompt")
+    ordinals = re.findall(r"\[chunk_ordinal=(\d+)", messages[-1]["content"])
+    if "412-67-3901" not in messages[-1]["content"]:
+        return "[]"
+    return json.dumps([{"chunk_ordinal": int(ordinals[0]), "span": "SSN on file: 412-67-3901",
+                        "label": "PII", "confidence": 0.97, "reasoning": "SSN."}])
+
+
+async def _set_label(doc_id: str, label: str | None, source: str = "ai") -> None:
+    async with new_session() as s:
+        doc = await s.get(Document, uuid.UUID(doc_id))
+        doc.relevancy_label, doc.relevancy_source = label, source
+        await s.commit()
+
+
+@pytest.mark.parametrize(
+    ("label", "message"),
+    [(None, "for relevance first"), ("uncertain", "A lawyer must decide"),
+     ("irrelevant", "not produced")],
+)
+async def test_only_produced_documents_are_redacted(api, llm, case_id, label, message):
+    doc = await _doc(case_id, "memo", SSN_TEXT)
+    await _set_label(doc, label)
+    llm.reply = redact_ssn
+
+    r = await api.post(f"/documents/{doc}/redactions/run")
+    assert r.status_code == 409 and message in r.json()["detail"]
+    shown = (await api.get(f"/documents/{doc}")).json()
+    assert shown["in_production"] is False and message in shown["production_note"]
+    assert llm.calls == []
+
+    await _set_label(doc, "relevant", source="lawyer")
+    assert (await api.post(f"/documents/{doc}/redactions/run")).json()["created"] == 1
+    assert (await api.get(f"/documents/{doc}")).json()["in_production"] is True
+
+
+async def test_family_members_of_a_relevant_document_are_redacted(api, llm, case_id):
+    email = (await api.post(f"/cases/{case_id}/emails", json={"subject": "Wire", "body": "x"})).json()
+    async with new_session() as s:
+        parent_id = (await s.execute(
+            select(Document.id).where(Document.email_id == uuid.UUID(email["id"]))
+        )).scalar_one()
+    attachment = await _doc(case_id, "form.pdf", SSN_TEXT, email_id=email["id"], source_type="pdf")
+    await _set_label(attachment, "irrelevant")
+    llm.reply = redact_ssn
+    assert (await api.post(f"/documents/{attachment}/redactions/run")).status_code == 409
+
+    await _set_label(str(parent_id), "relevant")
+    run = await api.post(f"/documents/{attachment}/redactions/run")
+    assert run.status_code == 200 and run.json()["created"] == 1
+
+
+async def test_case_redaction_run_covers_the_production(api, llm, case_id):
+    relevant = [await _doc(case_id, f"relevant {i}", SSN_TEXT) for i in range(2)]
+    for d in relevant:
+        await _set_label(d, "relevant")
+    await _set_label(await _doc(case_id, "vacation", VACATION), "irrelevant")
+    await _doc(case_id, "unreviewed", SSN_TEXT)
+    llm.reply = redact_ssn
+
+    async with api.stream("POST", f"/cases/{case_id}/redactions/stream") as r:
+        events = [json.loads(line) async for line in r.aiter_lines() if line]
+    assert events[0] == {"type": "started", "documents": 2, "not_in_production": 2}
+    assert [e["title"] for e in events if e["type"] == "document"] == ["relevant 0", "relevant 1"]
+    assert {e["document_id"] for e in events if e["type"] == "redaction"} == set(relevant)
+    assert events[-1] == {"type": "done", "documents": 2, "total": 2}
+
+    # Already-redacted documents are skipped unless asked to redo them.
+    async with api.stream("POST", f"/cases/{case_id}/redactions/stream") as r:
+        again = [json.loads(line) async for line in r.aiter_lines() if line]
+    assert again[0]["documents"] == 0
+    assert (await api.post(f"/cases/{uuid.uuid4()}/redactions/stream")).status_code == 404

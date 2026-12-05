@@ -82,3 +82,37 @@ async def lawyer_precedents(session: AsyncSession, case_id: uuid.UUID, limit: in
         for ai_label, label, reason in rows
     ]
     return "\n".join(lines) or "(none yet)"
+
+
+async def production_status(session: AsyncSession, doc: Document) -> tuple[bool, str | None]:
+    """Whether an own-production document goes out (and so gets redaction
+    review), with the reason when it doesn't.
+
+    Relevance comes first in review: only relevant documents, and the
+    members of a family with a relevant document, are produced. Everything
+    else is either decided not relevant or still waiting on a decision.
+    """
+    if doc.relevancy_label == "relevant":
+        return True, None
+    if doc.email_id is not None:
+        sibling_relevant = (
+            await session.execute(
+                select(Document.id)
+                .where(
+                    Document.email_id == doc.email_id,
+                    Document.production_type == "own",
+                    Document.relevancy_label == "relevant",
+                )
+                .limit(1)
+            )
+        ).first()
+        if sibling_relevant:
+            return True, None
+    if doc.relevancy_label is None:
+        return False, "Review this document for relevance first; only relevant documents are redacted."
+    if doc.relevancy_label == "uncertain":
+        return False, "A lawyer must decide this document's relevance first (the AI marked it needs review)."
+    return False, (
+        "Marked not relevant, so it is not produced and needs no redactions. "
+        "A lawyer can overrule that."
+    )

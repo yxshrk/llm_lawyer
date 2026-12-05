@@ -51,6 +51,10 @@ async def preflight() -> Preflight:
     return Preflight(ok=not problems, problems=problems)
 
 
+class NotInProduction(Exception):
+    """The relevance gate refused redaction: the document isn't produced."""
+
+
 class AppHarness:
     """Async context manager wrapping the ASGI app + a scratch case."""
 
@@ -173,10 +177,20 @@ class AppHarness:
                 }
         return out
 
+    async def decide_relevance(self, doc_id: str, label: str) -> None:
+        """Stand in for the lawyer working the needs-review queue."""
+        r = await self.c.patch(
+            f"/documents/{doc_id}/relevancy",
+            json={"label": label, "reason": "Benchmark: ground-truth label."},
+        )
+        r.raise_for_status()
+
     async def run_redactions(self, doc_id: str) -> list[dict]:
         r = await self.c.post(
             f"/documents/{doc_id}/redactions/run?batch_size=5"
         )
+        if r.status_code == 409:
+            raise NotInProduction(r.json().get("detail", ""))
         r.raise_for_status()
         lst = await self.c.get(f"/documents/{doc_id}/redactions")
         lst.raise_for_status()

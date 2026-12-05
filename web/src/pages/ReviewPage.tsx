@@ -198,10 +198,16 @@ export default function ReviewPage() {
           </div>
         </div>
         <div className="flex gap-2">
+          {!isOpposing && doc.in_production === false && (
+            <span className="self-center text-xs text-amber-700 max-w-sm text-right">
+              {doc.production_note}
+            </span>
+          )}
           {!isOpposing && (
             <button
               onClick={onRunReds}
-              disabled={runningReds}
+              disabled={runningReds || doc.in_production === false}
+              title={doc.in_production === false ? (doc.production_note ?? undefined) : undefined}
               className="px-4 py-2 bg-accent text-white text-sm rounded-md disabled:opacity-50"
             >
               {runningReds ? "Analyzing…" : "🔍 Run Redaction Analysis"}

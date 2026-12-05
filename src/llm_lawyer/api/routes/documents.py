@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
 from llm_lawyer.db.models import Chunk, Document, Email
+from llm_lawyer.db.relevance import production_status
 from llm_lawyer.db.session import SessionDep
 from llm_lawyer.documents import docx as docx_mod
 from llm_lawyer.documents import pdf as pdf_mod
@@ -60,6 +61,11 @@ class DocumentOut(BaseModel):
     email: EmailPreview | None = None
     created_at: str | None = None
     last_opened_at: str | None = None
+    relevancy_label: str | None = None
+    # Our production only: whether it goes out (and so gets redaction
+    # review), and why not when it doesn't.
+    in_production: bool | None = None
+    production_note: str | None = None
 
     @classmethod
     def of(cls, d: Document, chunk_count: int, **extra: object) -> DocumentOut:
@@ -78,6 +84,7 @@ class DocumentOut(BaseModel):
             chunk_count=chunk_count,
             created_at=d.created_at.isoformat() if d.created_at else None,
             last_opened_at=d.last_opened_at.isoformat() if d.last_opened_at else None,
+            relevancy_label=d.relevancy_label,
             **extra,
         )
 
@@ -261,6 +268,9 @@ async def get_document(session: SessionDep, document_id: uuid.UUID) -> DocumentO
     if doc is None:
         raise HTTPException(404, "Not found")
     counts = await _chunk_counts(session, [doc.id])
+    produced, note = (
+        await production_status(session, doc) if doc.production_type == "own" else (None, None)
+    )
     doc.last_opened_at = datetime.now(UTC)
     await session.commit()
 
@@ -283,4 +293,6 @@ async def get_document(session: SessionDep, document_id: uuid.UUID) -> DocumentO
         counts.get(doc.id, 0),
         signed_url=None if is_email else storage.signed_url(doc.storage_path),
         email=email_preview,
+        in_production=produced,
+        production_note=note,
     )

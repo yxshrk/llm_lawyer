@@ -68,6 +68,10 @@ export interface Document {
   email?: EmailPreview | null;
   created_at?: string | null;
   last_opened_at?: string | null;
+  relevancy_label?: RelevanceLabel | null;
+  /** Own production only: whether it goes out (and so gets redaction review). */
+  in_production?: boolean | null;
+  production_note?: string | null;
 }
 
 export type RelevanceLabel = "relevant" | "uncertain" | "irrelevant";
@@ -355,6 +359,23 @@ export type RelevanceStreamEvent =
       duplicates?: number;
     };
 
+/** Case-level redaction run: per-document redaction events tagged with document_id. */
+export type CaseRedactionEvent =
+  | { type: "started"; documents: number; not_in_production: number }
+  | { type: "document"; document_id: string; title: string; position: number }
+  | { type: "redaction"; document_id: string; redaction: Redaction }
+  | { type: "batch_start"; document_id: string; batch: number; total_batches: number }
+  | {
+      type: "batch_done";
+      document_id: string;
+      batch: number;
+      created: number;
+      rejected?: number;
+      error?: string;
+    }
+  | { type: "done"; documents?: number; total: number; document_id?: string }
+  | { type: "error"; message: string; document_id?: string };
+
 export type QaStreamEvent = StreamEvent | { type: "challenge"; challenge: RedactionChallenge };
 export type OpposingStreamEvent = StreamEvent | { type: "challenge"; challenge: OpposingChallenge };
 
@@ -580,6 +601,11 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ status, modified_span }),
     }),
+  streamCaseRedactions: (caseId: UUID, onlyNew = true, signal?: AbortSignal) =>
+    ndjsonStream<CaseRedactionEvent>(
+      `${BASE_URL}/cases/${caseId}/redactions/stream?only_new=${onlyNew}`,
+      { method: "POST", signal },
+    ),
   streamRedactions: (docId: UUID, batchSize = 5, signal?: AbortSignal) =>
     ndjsonStream(
       `${BASE_URL}/documents/${docId}/redactions/stream?batch_size=${batchSize}`,

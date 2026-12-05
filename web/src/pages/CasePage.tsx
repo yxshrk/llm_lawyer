@@ -174,6 +174,52 @@ export default function CasePage() {
     }
   };
 
+  const runCaseRedactions = async () => {
+    if (!caseId) return;
+    setAnyRunning(true);
+    pushEvent({ kind: "info", label: "Redacting the production", badge: "RED" });
+    let current = "";
+    try {
+      for await (const ev of api.streamCaseRedactions(caseId)) {
+        if (ev.type === "started") {
+          pushEvent({
+            kind: "info",
+            label: `${ev.documents} produced document(s) to redact`,
+            detail: ev.not_in_production
+              ? `${ev.not_in_production} not in production (not relevant or awaiting a relevance decision)`
+              : undefined,
+            badge: "RED",
+          });
+        } else if (ev.type === "document") {
+          current = ev.title;
+          pushEvent({ kind: "stage", label: `${ev.position}. ${ev.title}`, badge: "RED" });
+        } else if (ev.type === "redaction") {
+          pushEvent({
+            kind: "result",
+            label: `[${ev.redaction.label}] ${ev.redaction.text_span.slice(0, 60)}`,
+            detail: current,
+            badge: "RED",
+          });
+        } else if (ev.type === "batch_done" && ev.error) {
+          pushEvent({ kind: "error", label: `${current}: batch ${ev.batch} failed`, detail: ev.error, badge: "RED" });
+        } else if (ev.type === "error") {
+          pushEvent({ kind: "error", label: ev.message, badge: "RED" });
+        } else if (ev.type === "done" && ev.documents !== undefined) {
+          pushEvent({
+            kind: "done",
+            label: `Redaction done: ${ev.total} suggestion(s) across ${ev.documents} document(s)`,
+            badge: "RED",
+          });
+        }
+      }
+    } catch (e: unknown) {
+      pushEvent({ kind: "error", label: errorMessage(e, "Redaction run failed"), badge: "RED" });
+    } finally {
+      setAnyRunning(false);
+      await refresh();
+    }
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-6 py-6">
       <UploadStepper active={uploading} fileName={uploadName} />
@@ -239,6 +285,7 @@ export default function CasePage() {
           }}
           onChanged={refresh}
           onRunRelevancy={runRelevancy}
+          onRunRedactions={runCaseRedactions}
           rubricIssues={rubric?.rubric.issues ?? []}
         />
       )}
@@ -627,6 +674,7 @@ function PipelineTab({
   onUploadClick,
   onChanged,
   onRunRelevancy,
+  onRunRedactions,
   rubricIssues = [],
 }: {
   side: ProductionType;
@@ -636,6 +684,7 @@ function PipelineTab({
   onUploadClick: () => void;
   onChanged: () => void;
   onRunRelevancy?: (mode: "pending" | "all") => void;
+  onRunRedactions?: () => void;
   rubricIssues?: RubricIssue[];
 }) {
   const [sub, setSub] = useState<PipelineSub>("documents");
@@ -689,6 +738,7 @@ function PipelineTab({
           side={side}
           onUploadClick={onUploadClick}
           onRunRelevancy={onRunRelevancy}
+          onRunRedactions={onRunRedactions}
           onChanged={onChanged}
           rubricIssues={rubricIssues}
         />
@@ -710,6 +760,7 @@ function DocumentsTable({
   side,
   onUploadClick,
   onRunRelevancy,
+  onRunRedactions,
   onChanged,
   rubricIssues,
 }: {
@@ -718,9 +769,11 @@ function DocumentsTable({
   side: ProductionType;
   onUploadClick: () => void;
   onRunRelevancy?: (mode: "pending" | "all") => void;
+  onRunRedactions?: () => void;
   onChanged: () => void;
   rubricIssues: RubricIssue[];
 }) {
+  const produced = docs.filter((d) => d.relevancy_label === "relevant" || d.relevancy_family_relevant).length;
   return (
     <div>
       <div className="mb-4 flex items-center gap-3">
@@ -746,6 +799,16 @@ function DocumentsTable({
             >
               Re-review all
             </button>
+            {onRunRedactions && (
+              <button
+                onClick={onRunRedactions}
+                disabled={produced === 0}
+                className="px-4 py-2 bg-accent text-white text-sm rounded-md disabled:opacity-50"
+                title="Suggest redactions for every relevant document (and its family) that has none yet"
+              >
+                ✂️ Redact production ({produced})
+              </button>
+            )}
           </>
         )}
         <span className="text-xs text-muted">
