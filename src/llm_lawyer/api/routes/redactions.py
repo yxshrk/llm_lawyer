@@ -1,6 +1,8 @@
 """Pipeline 1 — redaction suggestions on our own production.
 
 For each document:
+  0. Only documents going into production are reviewed: relevant ones, and
+     members of a family with a relevant document (``db/relevance.py``).
   1. Load chunks + the Case Context Memo.
   2. Send chunks to the LLM in small batches; ask for structured JSON
      ``[{chunk_ordinal, span, label, confidence, reasoning}, ...]``.
@@ -24,11 +26,12 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import delete, select
+from sqlalchemy import delete, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
-from llm_lawyer.db.models import Chunk, Document, Redaction
+from llm_lawyer.db.models import Case, Chunk, Document, Redaction
+from llm_lawyer.db.relevance import in_production, production_status
 from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
@@ -104,6 +107,11 @@ async def _load_document_chunks(
         # Pipeline isolation: opposing counsel's production has its own
         # review pipeline and must never enter our privilege log.
         raise PipelineError(409, "Redaction review only runs on our own production")
+    produced, why_not = await production_status(session, doc)
+    if not produced:
+        # Relevance first, then redaction: a document that isn't going out
+        # needs no redactions, and redacting it would pad the privilege log.
+        raise PipelineError(409, why_not or "Not in production")
     chunks = list(
         (
             await session.execute(
@@ -246,6 +254,69 @@ async def stream_redactions(
                 session, doc, chunks, batch_size=batch_size, replace=replace
             ):
                 yield json.dumps(ev) + "\n"
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+@router.post("/cases/{case_id}/redactions/stream")
+async def stream_case_redactions(
+    case_id: uuid.UUID,
+    batch_size: BatchSize = 5,
+    only_new: bool = True,
+) -> StreamingResponse:
+    """Redaction review across the case's production, in one NDJSON stream.
+
+    Covers every own document going into production (relevant, or in a
+    family with a relevant document). With ``only_new`` (default) documents
+    that already have redaction suggestions are skipped; otherwise their
+    pending suggestions are replaced. Each document's events are the
+    single-document stream's, tagged with ``document_id``:
+      {"type": "started", "documents": int, "not_in_production": int}
+      {"type": "document", "document_id", "title", "position": int}
+      ...per-document events...
+      {"type": "done", "documents": int, "total": int}
+    """
+    async with new_session() as session:
+        if await session.get(Case, case_id) is None:
+            raise HTTPException(404, "Case not found")
+        own_total = (
+            await session.execute(
+                select(func.count()).select_from(Document).where(
+                    Document.case_id == case_id, Document.production_type == "own"
+                )
+            )
+        ).scalar_one()
+        produced = (Document.case_id == case_id, in_production())
+        n_produced = (
+            await session.execute(select(func.count()).select_from(Document).where(*produced))
+        ).scalar_one()
+        stmt = select(Document.id, Document.title).where(*produced)
+        if only_new:
+            stmt = stmt.where(~exists().where(Redaction.document_id == Document.id))
+        todo = (await session.execute(stmt.order_by(Document.created_at))).tuples().all()
+        not_in_production = own_total - n_produced
+
+    async def gen() -> AsyncIterator[str]:
+        yield json.dumps({"type": "started", "documents": len(todo),
+                          "not_in_production": not_in_production}) + "\n"
+        created = 0
+        async with new_session() as session:
+            for position, (doc_id, title) in enumerate(todo, start=1):
+                yield json.dumps({"type": "document", "document_id": str(doc_id),
+                                  "title": title, "position": position}) + "\n"
+                try:
+                    doc, chunks = await _load_document_chunks(session, doc_id)
+                except PipelineError as e:  # deleted or re-decided since the run began
+                    yield json.dumps({"type": "error", "document_id": str(doc_id),
+                                      "message": e.message}) + "\n"
+                    continue
+                async for ev in _redaction_events(
+                    session, doc, chunks, batch_size=batch_size, replace=not only_new
+                ):
+                    if ev["type"] == "done":
+                        created += ev["total"]
+                    yield json.dumps({**ev, "document_id": str(doc_id)}) + "\n"
+        yield json.dumps({"type": "done", "documents": len(todo), "total": created}) + "\n"
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
 

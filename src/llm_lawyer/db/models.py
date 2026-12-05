@@ -3,6 +3,8 @@
 Groups (FK relationships in parentheses):
 - :class:`Case` — a legal matter; owns documents, emails, memory, challenges.
 - :class:`Memory` (→ Case) — Case Context Memo entries per PRD §4.3.
+- :class:`RelevanceRubric` (→ Case) — versioned relevance criteria (issues,
+  key people, date range, terms) every relevance decision is made against.
 - :class:`Email` (→ Case) — raw email metadata; may be materialised into
   a :class:`Document` so it flows through Pipeline 1 / 2.
 - :class:`Document` (→ Case, Email) — the unit of review; has chunks,
@@ -31,6 +33,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
@@ -76,6 +79,59 @@ class Memory(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class RelevanceRubric(Base):
+    """The criteria relevance review applies, as a lawyer saved them.
+
+    Saving inserts a new version rather than editing in place, so every
+    relevance decision can point at the exact criteria it was made under.
+    ``content`` is a :class:`llm_lawyer.pipelines.rubric.Rubric`.
+    """
+    __tablename__ = "relevance_rubrics"
+    __table_args__ = (UniqueConstraint("case_id", "version"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    case_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("cases.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False, default="lawyer")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class RelevanceSample(Base):
+    """A simple random sample of one AI relevance pile, drawn for a lawyer to
+    check. Lawyer decisions on its documents estimate precision (from the
+    relevant pile) or elusion (from the not-relevant pile)."""
+    __tablename__ = "relevance_samples"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    case_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("cases.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    stratum: Mapped[str] = mapped_column(String(16), nullable=False)  # the AI label sampled
+    population: Mapped[int] = mapped_column(Integer, nullable=False)
+    document_ids: Mapped[list] = mapped_column(JSONB, nullable=False)
+    rubric_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("relevance_rubrics.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 
@@ -134,9 +190,26 @@ class Document(Base):
     production_type: Mapped[str] = mapped_column(
         String(16), nullable=False, default="own", server_default="own"
     )
+    # Relevance review (pipelines/relevance.py). ``relevancy_score`` is the
+    # reviewer's confidence in the label, not a similarity score.
     relevancy_label: Mapped[str | None] = mapped_column(String(32))
     relevancy_score: Mapped[float | None] = mapped_column()
     relevancy_reasoning: Mapped[str | None] = mapped_column(Text)
+    relevancy_issues: Mapped[list | None] = mapped_column(JSONB)  # rubric issue ids
+    relevancy_evidence: Mapped[list | None] = mapped_column(JSONB)  # [{quote, issue}], verified
+    # Who decided: ai | lawyer | duplicate (copied from an exact duplicate).
+    relevancy_source: Mapped[str | None] = mapped_column(String(16))
+    # What the AI said, kept when a lawyer decides: the basis for measuring
+    # the review (pipelines/metrics.py) and for the prompt's precedents.
+    relevancy_ai_label: Mapped[str | None] = mapped_column(String(32))
+    relevancy_signals: Mapped[dict | None] = mapped_column(JSONB)  # rag/signals.py, for ordering
+    relevancy_rubric_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("relevance_rubrics.id", ondelete="SET NULL")
+    )
+    # For source "duplicate": the exact duplicate whose decision this copies.
+    relevancy_basis_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="SET NULL")
+    )
     relevancy_classified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )

@@ -8,12 +8,17 @@ import {
   type ConsolidatedAggregate,
   type Email,
   type Memory,
+  type RelevanceSignals,
+  type RubricIssue,
+  type RubricVersion,
 } from "../lib/api";
 import { cn, errorMessage } from "../lib/utils";
 import { EmailModal } from "../components/EmailModal";
 import { UploadStepper } from "../components/UploadStepper";
 import { Loader } from "../components/Loader";
 import { QaPanel } from "../components/QaPanel";
+import { RelevanceQc } from "../components/RelevanceQc";
+import { RubricEditor } from "../components/RubricEditor";
 import { ActivityConsole, type ActivityEvent } from "../components/ActivityConsole";
 import { useActivityLog } from "../lib/useActivityLog";
 import type { AuditEvent } from "../lib/api";
@@ -41,6 +46,9 @@ export default function CasePage() {
   const [docs, setDocs] = useState<CaseDocument[]>([]);
   const [emails, setEmails] = useState<Email[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
+  const [rubric, setRubric] = useState<RubricVersion | null>(null);
+  // Bumped on every full refresh; panels that aggregate refetch on it.
+  const [dataVersion, setDataVersion] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [uploadName, setUploadName] = useState<string | undefined>();
   const { make: makeEvent } = useActivityLog();
@@ -55,16 +63,19 @@ export default function CasePage() {
 
   const refresh = async () => {
     if (!caseId) return;
-    const [c, d, e, m] = await Promise.all([
+    const [c, d, e, m, r] = await Promise.all([
       api.getCase(caseId),
       api.listCaseDocuments(caseId),
       api.listEmails(caseId),
       api.listMemories(caseId),
+      api.getRubric(caseId),
     ]);
     setCaseData(c);
     setDocs(d);
     setEmails(e);
     setMemories(m);
+    setRubric(r);
+    setDataVersion((v) => v + 1);
   };
 
   useEffect(() => {
@@ -102,40 +113,118 @@ export default function CasePage() {
     { id: "consolidated", label: "📑 Consolidated Case" },
   ];
 
-  const runRelevancy = async () => {
+  /**
+   * Run the AI relevance review and stream results into the table and the
+   * activity log. "pending" reviews only documents not yet reviewed under
+   * the current rubric; "all" re-reviews everything except lawyer decisions.
+   */
+  const runRelevancy = async (mode: "pending" | "all") => {
     if (!caseId) return;
     setAnyRunning(true);
-    pushEvent({ kind: "info", label: "Relevancy filter starting", badge: "REL" });
+    pushEvent({ kind: "info", label: "Relevance review starting", badge: "REL" });
     try {
-      for await (const ev of api.streamRelevancy(caseId)) {
+      for await (const ev of api.streamRelevancy(caseId, mode)) {
         if (ev.type === "started") {
           pushEvent({
             kind: "info",
-            label: "Query embedded (case memory)",
-            detail: ev.query_preview,
-            badge: "REL",
-          });
-        } else if (ev.type === "stage") {
-          pushEvent({
-            kind: "stage",
-            label: `Stage: ${ev.stage}${ev.doc_count != null ? ` (${ev.doc_count} docs)` : ""}`,
+            label: `Reviewing ${ev.total} document(s) against rubric v${ev.rubric_version}`,
+            detail: ev.skipped ? `${ev.skipped} already up to date or decided by a lawyer` : undefined,
             badge: "REL",
           });
         } else if (ev.type === "doc") {
+          if (ev.error || ev.skipped) {
+            pushEvent({
+              kind: ev.error ? "error" : "info",
+              label: `${ev.title}: ${ev.error ?? ev.skipped}`,
+              badge: "REL",
+            });
+            continue;
+          }
+          // Fill the table in as decisions arrive.
+          setDocs((prev) =>
+            prev.map((d) =>
+              d.id === ev.document_id
+                ? {
+                    ...d,
+                    relevancy_label: ev.label,
+                    relevancy_score: ev.confidence,
+                    relevancy_reasoning: ev.reasoning,
+                    relevancy_issues: ev.issues,
+                    relevancy_evidence: ev.evidence,
+                    relevancy_signals: ev.signals,
+                    relevancy_source: ev.duplicate_of ? "duplicate" : "ai",
+                    relevancy_basis_id: ev.duplicate_of ?? null,
+                    relevancy_stale: false,
+                  }
+                : d,
+            ),
+          );
           pushEvent({
             kind: "result",
-            label: `[${ev.label.toUpperCase()}] ${ev.score.toFixed(2)} · ${ev.title}`,
+            label: `[${relevanceText(ev.label)}] ${ev.title}${ev.issues?.length ? ` · ${ev.issues.join(", ")}` : ""}`,
             detail: ev.reasoning,
             badge: "REL",
           });
         } else if (ev.type === "done") {
-          pushEvent({ kind: "done", label: `Relevancy done (${ev.total ?? 0} docs)`, badge: "REL" });
-        } else if (ev.type === "error") {
-          pushEvent({ kind: "error", label: ev.message, badge: "REL" });
+          const parts = [
+            `${ev.relevant ?? 0} relevant`,
+            `${ev.uncertain ?? 0} need review`,
+            `${ev.irrelevant ?? 0} not relevant`,
+            ...(ev.failed ? [`${ev.failed} failed`] : []),
+          ];
+          pushEvent({ kind: "done", label: `Relevance review done: ${parts.join(", ")}`, badge: "REL" });
         }
       }
     } catch (e: unknown) {
-      pushEvent({ kind: "error", label: errorMessage(e, "Relevancy stream failed"), badge: "REL" });
+      pushEvent({ kind: "error", label: errorMessage(e, "Relevance review failed"), badge: "REL" });
+    } finally {
+      setAnyRunning(false);
+      await refresh();
+    }
+  };
+
+  /** Suggest redactions for every produced document (relevant, or in a
+   * relevant document's email family) that has none yet. */
+  const runCaseRedactions = async () => {
+    if (!caseId) return;
+    setAnyRunning(true);
+    pushEvent({ kind: "info", label: "Redacting the production", badge: "RED" });
+    let current = "";
+    try {
+      for await (const ev of api.streamCaseRedactions(caseId)) {
+        if (ev.type === "started" && ev.document_id === undefined) {
+          pushEvent({
+            kind: "info",
+            label: `${ev.documents} produced document(s) to redact`,
+            detail: ev.not_in_production
+              ? `${ev.not_in_production} not in production (not relevant or awaiting a relevance decision)`
+              : undefined,
+            badge: "RED",
+          });
+        } else if (ev.type === "document") {
+          current = ev.title;
+          pushEvent({ kind: "stage", label: `${ev.position}. ${ev.title}`, badge: "RED" });
+        } else if (ev.type === "redaction") {
+          pushEvent({
+            kind: "result",
+            label: `[${ev.redaction.label}] ${ev.redaction.text_span.slice(0, 60)}`,
+            detail: current,
+            badge: "RED",
+          });
+        } else if (ev.type === "batch_done" && ev.error) {
+          pushEvent({ kind: "error", label: `${current}: batch ${ev.batch} failed`, detail: ev.error, badge: "RED" });
+        } else if (ev.type === "error") {
+          pushEvent({ kind: "error", label: ev.message, badge: "RED" });
+        } else if (ev.type === "done" && ev.documents !== undefined) {
+          pushEvent({
+            kind: "done",
+            label: `Redaction done: ${ev.total} suggestion(s) across ${ev.documents} document(s)`,
+            badge: "RED",
+          });
+        }
+      }
+    } catch (e: unknown) {
+      pushEvent({ kind: "error", label: errorMessage(e, "Redaction run failed"), badge: "RED" });
     } finally {
       setAnyRunning(false);
       await refresh();
@@ -207,6 +296,9 @@ export default function CasePage() {
           }}
           onChanged={refresh}
           onRunRelevancy={runRelevancy}
+          onRunRedactions={runCaseRedactions}
+          rubricIssues={rubric?.rubric.issues ?? []}
+          dataVersion={dataVersion}
         />
       )}
       {topTab === "opposing" && (
@@ -254,13 +346,19 @@ function DocRow({
   d,
   i,
   caseId,
+  basisTitle,
+  decide,
 }: {
   d: CaseDocument;
   i: number;
   caseId: string;
+  basisTitle?: string;
+  /** Present on our own production: the lawyer can decide relevance here. */
+  decide?: { issues: RubricIssue[]; onDecided: () => void };
 }) {
   const [expanded, setExpanded] = useState(false);
-  const hasReason = !!d.relevancy_reasoning;
+  const hasReason = !!d.relevancy_reasoning || !!d.relevancy_family_relevant;
+  const canExpand = hasReason || !!decide;
   const del = async () => {
     if (!confirm(`Delete "${d.title}"? This also deletes its chunks, redactions, and challenges.`)) return;
     await fetch(`${(import.meta.env.VITE_API_URL ?? "http://localhost:8000")}/documents/${d.id}`, {
@@ -279,7 +377,8 @@ function DocRow({
           >
             📄 {d.title}
           </Link>
-          {d.email_id && (
+          {/* An email's own body has email_id too; only other files are attachments. */}
+          {d.email_id && d.source_type !== "email" && (
             <span className="ml-2 text-[10px] text-muted">(email attachment)</span>
           )}
         </td>
@@ -290,14 +389,14 @@ function DocRow({
         <td className="px-4 py-2 text-muted align-top">{d.author || "—"}</td>
         <td className="px-4 py-2 align-top">
           <div className="flex items-center gap-2">
-            <RelevancyBadge label={d.relevancy_label} score={d.relevancy_score} />
-            {hasReason && (
+            <RelevancyBadge d={d} />
+            {canExpand && (
               <button
                 onClick={() => setExpanded((v) => !v)}
                 className="text-[10px] text-accent hover:underline"
-                title={expanded ? "Hide reasoning" : "Show LLM reasoning"}
+                title={expanded ? "Hide" : "Show reasoning and quoted evidence, and decide"}
               >
-                {expanded ? "− why" : "+ why"}
+                {expanded ? "− hide" : hasReason ? "+ why / decide" : "+ decide"}
               </button>
             )}
           </div>
@@ -315,15 +414,40 @@ function DocRow({
           </button>
         </td>
       </tr>
-      {expanded && hasReason && (
+      {expanded && canExpand && (
         <tr>
           <td colSpan={7} className="px-4 pb-3 bg-stone-50">
             <div className="text-xs border-l-4 border-accent bg-white rounded p-3 text-stone-700">
-              <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
-                LLM reasoning · classified{" "}
-                {d.relevancy_score != null && <>· {d.relevancy_score.toFixed(2)} similarity</>}
-              </div>
+              {d.relevancy_label && (
+                <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
+                  {d.relevancy_source === "lawyer"
+                    ? "Lawyer decision"
+                    : d.relevancy_source === "duplicate"
+                    ? `Copied from exact duplicate${basisTitle ? ` “${basisTitle}”` : ""}`
+                    : "AI reviewer"}
+                  {d.relevancy_score != null && <> · {Math.round(d.relevancy_score * 100)}% confident</>}
+                </div>
+              )}
               {d.relevancy_reasoning}
+              {!!d.relevancy_evidence?.length && (
+                <ul className="mt-2 space-y-1">
+                  {d.relevancy_evidence.map((ev, j) => (
+                    <li key={j} className="pl-2 border-l-2 border-stone-200">
+                      {ev.issue && (
+                        <span className="font-mono text-[10px] text-sky-800 mr-1">{ev.issue}</span>
+                      )}
+                      <q className="italic">{ev.quote}</q>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <SignalsLine s={d.relevancy_signals} />
+              {d.relevancy_family_relevant && (
+                <div className="mt-2 text-[11px] text-emerald-800">
+                  Produced with its email family: another member of the family is relevant.
+                </div>
+              )}
+              {decide && <LawyerDecision d={d} issues={decide.issues} onDecided={decide.onDecided} />}
             </div>
           </td>
         </tr>
@@ -332,18 +456,164 @@ function DocRow({
   );
 }
 
-function RelevancyBadge({ label, score }: { label?: string | null; score?: number | null }) {
-  if (!label) return <span className="text-[10px] text-muted">unclassified</span>;
+/**
+ * The lawyer's relevance decision on one document: pick the rubric issues it
+ * bears on, optionally give a reason, and mark it relevant or not. A reason
+ * given when overruling the AI is fed back to it as a precedent.
+ */
+function LawyerDecision({
+  d,
+  issues,
+  onDecided,
+}: {
+  d: CaseDocument;
+  issues: RubricIssue[];
+  onDecided: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [picked, setPicked] = useState<string[]>(d.relevancy_issues ?? []);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const decide = async (label: "relevant" | "irrelevant") => {
+    setBusy(true);
+    setError(null);
+    try {
+      // Only ids in the current rubric: one the rubric has dropped can't be
+      // shown, so it mustn't be sent either.
+      const current = picked.filter((id) => issues.some((i) => i.id === id));
+      await api.decideRelevance(d.id, {
+        label,
+        reason: reason.trim() || undefined,
+        issues: label === "relevant" ? current : [],
+      });
+      onDecided();
+    } catch (e: unknown) {
+      setError(errorMessage(e, "Could not save the decision"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-3 pt-3 border-t border-line first:mt-0 first:pt-0 first:border-t-0">
+      <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
+        {d.relevancy_source === "lawyer" ? "Change your decision" : "Your decision"}
+      </div>
+      {issues.length > 0 && (
+        <div className="flex flex-wrap gap-1 mb-2">
+          {issues.map((issue) => {
+            const on = picked.includes(issue.id);
+            return (
+              <button
+                key={issue.id}
+                onClick={() => setPicked((p) => (on ? p.filter((x) => x !== issue.id) : [...p, issue.id]))}
+                className={cn(
+                  "px-1.5 py-0.5 text-[10px] rounded border",
+                  on ? "bg-sky-50 text-sky-800 border-sky-300" : "border-line text-muted",
+                )}
+                title={issue.description || issue.title}
+              >
+                {issue.id} · {issue.title}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <input
+        className="w-full border border-line rounded-md px-2 py-1 text-xs"
+        placeholder="Reason (optional). When you overrule the AI, it learns from this on the next run."
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+      />
+      <div className="flex items-center gap-2 mt-2">
+        <button
+          disabled={busy}
+          onClick={() => decide("relevant")}
+          className="px-3 py-1 text-xs rounded-md bg-emerald-600 text-white disabled:opacity-50"
+        >
+          Relevant
+        </button>
+        <button
+          disabled={busy}
+          onClick={() => decide("irrelevant")}
+          className="px-3 py-1 text-xs rounded-md border border-line disabled:opacity-50"
+        >
+          Not relevant
+        </button>
+        {error && <span className="text-rose-700">{error}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** The search facts that ordered the review queue (terms, people, date). */
+function SignalsLine({ s }: { s?: RelevanceSignals | null }) {
+  if (!s) return null;
+  const parts = [
+    ...(s.terms.length ? [`terms: ${s.terms.join(", ")}`] : []),
+    ...s.people,
+    ...(s.in_date_range === null ? [] : [s.in_date_range ? "in date range" : "outside date range"]),
+  ];
+  if (!parts.length) return null;
+  return (
+    <div
+      className="mt-2 text-[10px] text-muted"
+      title="Found by search before review. Used to order the queue and as hints, never to decide."
+    >
+      Search signals: {parts.join(" · ")}
+    </div>
+  );
+}
+
+/** Display text for a stored label ("uncertain" is shown as "needs review"). */
+function relevanceText(label?: string | null): string {
+  if (label === "uncertain") return "NEEDS REVIEW";
+  if (label === "irrelevant") return "NOT RELEVANT";
+  return (label ?? "").toUpperCase();
+}
+
+/** Label, issue chips, and flags for family production, duplicates and
+ * decisions made under an older rubric. */
+function RelevancyBadge({ d }: { d: CaseDocument }) {
+  if (!d.relevancy_label) return <span className="text-[10px] text-muted">not reviewed</span>;
   const cls =
-    label === "relevant"
+    d.relevancy_label === "relevant"
       ? "bg-emerald-100 text-emerald-800"
-      : label === "uncertain"
+      : d.relevancy_label === "uncertain"
       ? "bg-amber-100 text-amber-800"
       : "bg-stone-200 text-stone-600";
   return (
-    <span className={cn("px-2 py-0.5 text-[10px] font-semibold rounded", cls)}>
-      {label.toUpperCase()}
-      {score != null && <span className="ml-1 opacity-70">{score.toFixed(2)}</span>}
+    <span className="inline-flex items-center gap-1 flex-wrap">
+      <span className={cn("px-2 py-0.5 text-[10px] font-semibold rounded", cls)}>
+        {relevanceText(d.relevancy_label)}
+      </span>
+      {d.relevancy_issues?.map((id) => (
+        <span
+          key={id}
+          className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-sky-50 text-sky-800 border border-sky-200"
+        >
+          {id}
+        </span>
+      ))}
+      {d.relevancy_family_relevant && (
+        <span
+          className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-50 text-emerald-800 border border-emerald-200"
+          title="Produced with its email family: another member is relevant"
+        >
+          + family
+        </span>
+      )}
+      {d.relevancy_source === "duplicate" && (
+        <span className="text-[10px] text-muted" title="Decision copied from an exact duplicate">
+          · duplicate
+        </span>
+      )}
+      {d.relevancy_stale && (
+        <span className="text-[10px] text-amber-700" title="Decided under an older rubric version">
+          · outdated
+        </span>
+      )}
     </span>
   );
 }
@@ -431,6 +701,9 @@ function PipelineTab({
   onUploadClick,
   onChanged,
   onRunRelevancy,
+  onRunRedactions,
+  rubricIssues = [],
+  dataVersion = 0,
 }: {
   side: ProductionType;
   caseId: string;
@@ -438,7 +711,10 @@ function PipelineTab({
   emails: Email[];
   onUploadClick: () => void;
   onChanged: () => void;
-  onRunRelevancy?: () => void;
+  onRunRelevancy?: (mode: "pending" | "all") => void;
+  onRunRedactions?: () => void;
+  rubricIssues?: RubricIssue[];
+  dataVersion?: number;
 }) {
   const [sub, setSub] = useState<PipelineSub>("documents");
   const isOpposing = side === "opposing";
@@ -491,6 +767,10 @@ function PipelineTab({
           side={side}
           onUploadClick={onUploadClick}
           onRunRelevancy={onRunRelevancy}
+          onRunRedactions={onRunRedactions}
+          onChanged={onChanged}
+          rubricIssues={rubricIssues}
+          dataVersion={dataVersion}
         />
       ) : (
         <EmailsTable
@@ -510,13 +790,22 @@ function DocumentsTable({
   side,
   onUploadClick,
   onRunRelevancy,
+  onRunRedactions,
+  onChanged,
+  rubricIssues,
+  dataVersion,
 }: {
   caseId: string;
   docs: CaseDocument[];
   side: ProductionType;
   onUploadClick: () => void;
-  onRunRelevancy?: () => void;
+  onRunRelevancy?: (mode: "pending" | "all") => void;
+  onRunRedactions?: () => void;
+  onChanged: () => void;
+  rubricIssues: RubricIssue[];
+  dataVersion: number;
 }) {
+  const produced = docs.filter((d) => d.relevancy_label === "relevant" || d.relevancy_family_relevant).length;
   return (
     <div>
       <div className="mb-4 flex items-center gap-3">
@@ -527,18 +816,38 @@ function DocumentsTable({
           + Upload {side === "opposing" ? "Opposing Counsel " : ""}PDF or DOCX
         </button>
         {side === "own" && onRunRelevancy && docs.length > 0 && (
-          <button
-            onClick={onRunRelevancy}
-            className="px-4 py-2 bg-emerald-600 text-white text-sm rounded-md"
-            title="Embed case context, rank docs by relevance, tag irrelevant ones to skip redaction"
-          >
-            🎯 Run Relevancy Filter
-          </button>
+          <>
+            <button
+              onClick={() => onRunRelevancy("pending")}
+              className="px-4 py-2 bg-emerald-600 text-white text-sm rounded-md"
+              title="Review documents not yet reviewed (or reviewed under an older rubric) against the case's relevance rubric"
+            >
+              🎯 Review relevance
+            </button>
+            <button
+              onClick={() => onRunRelevancy("all")}
+              className="px-3 py-2 text-xs border border-line rounded-md"
+              title="Review every document again. Lawyer decisions are kept."
+            >
+              Re-review all
+            </button>
+            {onRunRedactions && (
+              <button
+                onClick={onRunRedactions}
+                disabled={produced === 0}
+                className="px-4 py-2 bg-accent text-white text-sm rounded-md disabled:opacity-50"
+                title="Suggest redactions for every relevant document (and its family) that has none yet"
+              >
+                ✂️ Redact production ({produced})
+              </button>
+            )}
+          </>
         )}
         <span className="text-xs text-muted">
           Ingests, chunks, embeds, and labels as <b>{side}</b> production.
         </span>
       </div>
+      {side === "own" && <RelevanceQc caseId={caseId} onChanged={onChanged} refreshKey={dataVersion} />}
       {docs.length === 0 ? (
         <div className="p-8 text-center border border-dashed border-line rounded-lg text-muted">
           No documents yet.
@@ -552,14 +861,21 @@ function DocumentsTable({
                 <th className="px-4 py-2">Title</th>
                 <th className="px-4 py-2">Type</th>
                 <th className="px-4 py-2">Author</th>
-                <th className="px-4 py-2">Relevancy</th>
+                <th className="px-4 py-2">Relevance</th>
                 <th className="px-4 py-2">Uploaded</th>
                 <th className="px-2 py-2 w-8"></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {docs.map((d, i) => (
-                <DocRow key={d.id} d={d} i={i} caseId={caseId} />
+                <DocRow
+                  key={d.id}
+                  d={d}
+                  i={i}
+                  caseId={caseId}
+                  basisTitle={docs.find((x) => x.id === d.relevancy_basis_id)?.title}
+                  decide={side === "own" ? { issues: rubricIssues, onDecided: onChanged } : undefined}
+                />
               ))}
             </tbody>
           </table>
@@ -733,6 +1049,7 @@ function EmailsTable({
           email={active}
           caseId={caseId}
           onClose={() => setActive(null)}
+          onChanged={onChanged}
         />
       )}
     </div>
@@ -770,6 +1087,7 @@ function CaseContextTab({
             onChanged={onChanged}
           />
         ))}
+        <RubricEditor caseId={caseId} onSaved={onChanged} />
       </div>
     </div>
   );

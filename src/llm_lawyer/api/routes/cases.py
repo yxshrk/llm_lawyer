@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer.db.models import Case, Document, Memory
+from llm_lawyer.db.relevance import latest_rubric, relevant_families
 from llm_lawyer.db.session import SessionDep
 
 router = APIRouter(prefix="/cases", tags=["cases"])
@@ -186,6 +187,8 @@ async def list_case_documents(
     if production_type is not None:
         stmt = stmt.where(Document.production_type == production_type)
     rows = (await session.execute(stmt)).scalars().all()
+    current = await latest_rubric(session, case_id)
+    families = await relevant_families(session, case_id)
     return [
         {
             "id": str(d.id),
@@ -198,6 +201,22 @@ async def list_case_documents(
             "relevancy_label": d.relevancy_label,
             "relevancy_score": d.relevancy_score,
             "relevancy_reasoning": d.relevancy_reasoning,
+            "relevancy_issues": d.relevancy_issues or [],
+            "relevancy_evidence": d.relevancy_evidence or [],
+            "relevancy_source": d.relevancy_source,
+            "relevancy_signals": d.relevancy_signals,
+            "relevancy_basis_id": str(d.relevancy_basis_id) if d.relevancy_basis_id else None,
+            # Not relevant on its own, but produced with a relevant family member.
+            "relevancy_family_relevant": (
+                d.production_type == "own"
+                and d.relevancy_label != "relevant"
+                and d.email_id in families
+            ),
+            # An AI decision made under an older rubric version (or none).
+            "relevancy_stale": (
+                d.relevancy_source in ("ai", "duplicate")
+                and (current is None or d.relevancy_rubric_id != current.id)
+            ),
             "relevancy_classified_at": (
                 d.relevancy_classified_at.isoformat() if d.relevancy_classified_at else None
             ),

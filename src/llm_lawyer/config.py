@@ -31,10 +31,22 @@ class Settings(BaseSettings):
         description="Async Postgres URL, e.g. postgresql+asyncpg://...",
     )
 
-    # LLM providers — tried in priority order, falling back on quota/auth/connection errors.
+    # LLM providers — tried in priority order, falling back on quota/auth/connection
+    # errors. Providers without an API key are skipped.
     llm_providers: list[str] = Field(
-        default_factory=lambda: ["openai", "gemini", "groq"]
+        default_factory=lambda: ["anthropic", "openai", "gemini", "groq"]
     )
+
+    # Claude, via the Anthropic SDK (llm/anthropic_provider.py).
+    anthropic_api_key: str = Field(default="")
+    anthropic_model: str = Field(default="claude-opus-5-5")
+    # How hard Claude thinks (low | medium | high | xhigh | max). Replaces
+    # temperature, which current Claude models don't accept.
+    anthropic_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    # Covers thinking as well as the answer, so it's above llm_max_output_tokens.
+    anthropic_max_tokens: int = 16000
+    # Thinking makes replies slower than the other providers'; give Claude its own budget.
+    anthropic_timeout_seconds: float = 180.0
 
     openai_api_key: str = Field(default="")
     openai_model: str = Field(default="gpt-5.2")
@@ -68,9 +80,9 @@ class Settings(BaseSettings):
     # Web search for opposing counsel case research
     tavily_api_key: str = Field(default="")
 
-    # Relevancy thresholds (cosine similarity-based)
-    relevancy_high_threshold: float = 0.55
-    relevancy_low_threshold: float = 0.30
+    # Relevance review reads whole documents; longer ones are split into
+    # consecutive windows of about this many tokens, each its own LLM call.
+    relevance_window_tokens: int = 6000
 
     # RAG
     # These are the live chunker defaults — ``chunk_blocks()`` resolves its

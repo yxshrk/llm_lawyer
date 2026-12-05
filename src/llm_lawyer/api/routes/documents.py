@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
 from llm_lawyer.db.models import Chunk, Document, Email
+from llm_lawyer.db.relevance import production_status
 from llm_lawyer.db.session import SessionDep
 from llm_lawyer.documents import docx as docx_mod
 from llm_lawyer.documents import pdf as pdf_mod
@@ -60,6 +61,11 @@ class DocumentOut(BaseModel):
     email: EmailPreview | None = None
     created_at: str | None = None
     last_opened_at: str | None = None
+    relevancy_label: str | None = None
+    # Our production only: whether it goes out (and so gets redaction
+    # review), and why not when it doesn't.
+    in_production: bool | None = None
+    production_note: str | None = None
 
     @classmethod
     def of(cls, d: Document, chunk_count: int, **extra: object) -> DocumentOut:
@@ -78,6 +84,7 @@ class DocumentOut(BaseModel):
             chunk_count=chunk_count,
             created_at=d.created_at.isoformat() if d.created_at else None,
             last_opened_at=d.last_opened_at.isoformat() if d.last_opened_at else None,
+            relevancy_label=d.relevancy_label,
             **extra,
         )
 
@@ -126,10 +133,19 @@ async def upload_document(
     file: Annotated[UploadFile, File(...)],
     case_id: Annotated[uuid.UUID | None, Form()] = None,
     production_type: Annotated[Literal["own", "opposing"], Form()] = "own",
+    email_id: Annotated[uuid.UUID | None, Form(description="Attach to this email (its family)")] = None,
 ) -> DocumentOut:
     data = await file.read()
     if not data:
         raise HTTPException(400, "Empty file")
+    if email_id is not None:
+        # An attachment joins its email's family, so it must share the
+        # email's matter and production side.
+        parent = await session.get(Email, email_id)
+        if parent is None or case_id is None or parent.case_id != case_id:
+            raise HTTPException(422, "email_id must be an email in the same case")
+        if parent.production_type != production_type:
+            raise HTTPException(422, "An attachment must have its email's production_type")
 
     source_type, mime = _detect_type(file.content_type, file.filename or "")
     sha = hashlib.sha256(data).hexdigest()
@@ -164,6 +180,7 @@ async def upload_document(
     doc = Document(
         id=doc_id,
         case_id=case_id,
+        email_id=email_id,
         title=filename,
         author=author,
         source_type=source_type,
@@ -188,6 +205,7 @@ async def upload_document(
                 "sha256": sha,
                 "production_type": production_type,
                 "embedding_model": prepared.embeddings.model,
+                "email_id": str(email_id) if email_id else None,
             },
         )
         await session.commit()
@@ -250,6 +268,9 @@ async def get_document(session: SessionDep, document_id: uuid.UUID) -> DocumentO
     if doc is None:
         raise HTTPException(404, "Not found")
     counts = await _chunk_counts(session, [doc.id])
+    produced, note = (
+        await production_status(session, doc) if doc.production_type == "own" else (None, None)
+    )
     doc.last_opened_at = datetime.now(UTC)
     await session.commit()
 
@@ -272,4 +293,6 @@ async def get_document(session: SessionDep, document_id: uuid.UUID) -> DocumentO
         counts.get(doc.id, 0),
         signed_url=None if is_email else storage.signed_url(doc.storage_path),
         email=email_preview,
+        in_production=produced,
+        production_note=note,
     )

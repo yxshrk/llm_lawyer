@@ -12,14 +12,16 @@ from llm_lawyer.bench.dataset import (
     collapse_mbox,
     load_ground_truth,
 )
-from llm_lawyer.bench.harness import AppHarness
+from llm_lawyer.bench.harness import AppHarness, NotInProduction
 
 
 def _log(msg: str) -> None:
     print(f"[bench] {msg}", flush=True)
 
 
-async def run_benchmark() -> tuple[list[scorers.Check], dict]:
+async def run_benchmark(only: str | None = None) -> tuple[list[scorers.Check], dict]:
+    """Run every pipeline, or with ``only="relevancy"`` just ingest +
+    relevance review (a cheap way to compare relevance changes)."""
     gt = load_ground_truth()
     items = build_dataset(gt)
     all_checks: list[scorers.Check] = []
@@ -42,13 +44,27 @@ async def run_benchmark() -> tuple[list[scorers.Check], dict]:
         _log(f"ingested {len(doc_by_path)} own documents")
 
         # --- relevancy -----------------------------------------------------
-        _log("running relevancy filter…")
+        rubric = await h.adopt_drafted_rubric()
+        _log(f"relevance rubric drafted: {len(rubric['issues'])} issues")
+        _log("running relevance review…")
         rel = await h.run_relevancy()  # doc_id -> {label,...}
         predicted = {
             path: rel.get(did, {}).get("label")
             for path, did in doc_by_path.items()
         }
         all_checks += scorers.score_relevancy(gt["relevancy"], predicted)
+        if only == "relevancy":
+            return all_checks, scorers.summarize(all_checks)
+
+        # The lawyer works the needs-review queue before redaction (only
+        # produced documents are redacted); ground truth stands in for them.
+        expected = {e["file"]: e["expected"] for e in gt["relevancy"]}
+        resolved = 0
+        for path, did in doc_by_path.items():
+            if predicted.get(path) == "uncertain" and expected.get(path) in ("relevant", "irrelevant"):
+                await h.decide_relevance(did, expected[path])
+                resolved += 1
+        _log(f"lawyer resolved {resolved} needs-review documents (ground truth)")
 
         # --- our redactions ------------------------------------------------
         body_by_path = {it.rel_path: it.email.body for it in items}
@@ -63,7 +79,15 @@ async def run_benchmark() -> tuple[list[scorers.Check], dict]:
                 )
                 continue
             _log(f"redactions: {path}")
-            reds = await h.run_redactions(did)
+            try:
+                reds = await h.run_redactions(did)
+            except NotInProduction as e:
+                # A relevant document the review culled never reaches redaction.
+                all_checks.append(
+                    scorers.Check("redaction", f"{path}: in production", False,
+                                  "critical", f"blocked by relevance: {e}")
+                )
+                continue
             red_by_path[path] = reds
             all_checks += scorers.score_redactions(
                 r_gt, body_by_path.get(path, ""), reds

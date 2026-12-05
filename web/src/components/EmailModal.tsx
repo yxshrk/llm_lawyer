@@ -1,15 +1,40 @@
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { type Email } from "../lib/api";
+import { api, type Email } from "../lib/api";
+import { errorMessage } from "../lib/utils";
 
 export function EmailModal({
   email,
   caseId,
   onClose,
+  onChanged,
 }: {
   email: Email;
   caseId: string;
   onClose: () => void;
+  onChanged?: () => void;
 }) {
+  const [attachments, setAttachments] = useState(email.attachments);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  // An attachment joins the email's family: if any member is relevant, the
+  // whole family is produced.
+  const attach = async (file: File) => {
+    setUploading(true);
+    setError(null);
+    try {
+      const d = await api.uploadDocumentWithType(file, caseId, email.production_type ?? "own", email.id);
+      setAttachments((a) => [...a, { id: d.id, title: d.title, source_type: d.source_type }]);
+      onChanged?.();
+    } catch (e: unknown) {
+      setError(errorMessage(e, "Upload failed"));
+    } finally {
+      setUploading(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4"
@@ -50,11 +75,22 @@ export function EmailModal({
           </div>
           <div className="text-muted">Attachments</div>
           <div>
-            {email.attachments.length === 0 ? (
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".pdf,.docx"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) attach(f);
+                e.currentTarget.value = "";
+              }}
+            />
+            {attachments.length === 0 ? (
               <span className="text-muted">None</span>
             ) : (
               <div className="flex flex-wrap gap-2">
-                {email.attachments.map((a) => (
+                {attachments.map((a) => (
                   <Link
                     key={a.id}
                     to={`/cases/${caseId}/documents/${a.id}`}
@@ -66,6 +102,14 @@ export function EmailModal({
                 ))}
               </div>
             )}
+            <button
+              onClick={() => fileRef.current?.click()}
+              disabled={uploading}
+              className="mt-2 text-xs text-accent hover:underline disabled:opacity-50"
+            >
+              {uploading ? "Uploading…" : "+ Attach PDF or DOCX"}
+            </button>
+            {error && <div className="mt-1 text-xs text-rose-700">{error}</div>}
           </div>
         </div>
 

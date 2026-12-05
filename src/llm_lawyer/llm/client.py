@@ -1,14 +1,17 @@
-"""Multi-provider LLM client with OpenAI → Gemini → Groq fallback.
+"""Multi-provider LLM client: Claude → OpenAI → Gemini → Groq fallback.
 
-All three providers speak the OpenAI Chat Completions protocol (Gemini and
-Groq expose OpenAI-compatible endpoints), so one AsyncOpenAI instance per
-provider — each with its own base_url and api_key — handles everything.
+Claude is called through the official Anthropic SDK
+(:mod:`llm_lawyer.llm.anthropic_provider`). OpenAI, Gemini and Groq all
+speak the OpenAI Chat Completions protocol (Gemini and Groq expose
+OpenAI-compatible endpoints), so one AsyncOpenAI instance per provider,
+each with its own base_url and api_key, handles those three.
 
 :func:`chat_completion` iterates :attr:`Settings.llm_providers` in order and
 falls back on any SDK-level failure or an empty response. Callers pass
 ``task="structured"`` for JSON outputs (low temperature) or ``"narrative"``
 for memos/chat (higher temperature); ``json_mode=True`` asks the provider for
-strict JSON via ``response_format``.
+strict JSON via ``response_format``. (Claude takes neither: it samples with
+its defaults, and its prompts carry the JSON instruction.)
 
 Each provider gets a bounded timeout and retry budget
 (:attr:`Settings.llm_timeout_seconds` / :attr:`Settings.llm_max_retries`) so
@@ -22,6 +25,7 @@ from typing import Literal
 from openai import APIError, AsyncOpenAI
 
 from llm_lawyer.config import get_settings
+from llm_lawyer.llm import anthropic_provider
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +42,7 @@ class ChatResult:
     completion_tokens: int
 
 
+# Providers reached through the OpenAI SDK; "anthropic" has its own adapter.
 PROVIDER_BASE_URLS: dict[str, str | None] = {
     "openai": None,  # default api.openai.com
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -48,6 +53,7 @@ PROVIDER_BASE_URLS: dict[str, str | None] = {
 def _provider_key(provider: str) -> str:
     s = get_settings()
     return {
+        "anthropic": s.anthropic_api_key,
         "openai": s.openai_api_key,
         "gemini": s.gemini_api_key,
         "groq": s.groq_api_key,
@@ -77,7 +83,8 @@ def _client_for(provider: str) -> AsyncOpenAI:
 def configured_providers() -> list[str]:
     """Providers from settings, in priority order, that have an API key."""
     s = get_settings()
-    return [p for p in s.llm_providers if p in PROVIDER_BASE_URLS and _provider_key(p)]
+    known = {"anthropic", *PROVIDER_BASE_URLS}
+    return [p for p in s.llm_providers if p in known and _provider_key(p)]
 
 
 def _request_kwargs(
@@ -123,7 +130,8 @@ async def chat_completion(
     providers = configured_providers()
     if not providers:
         raise RuntimeError(
-            "No LLM provider configured — set OPENAI_API_KEY, GEMINI_API_KEY, or GROQ_API_KEY"
+            "No LLM provider configured — set ANTHROPIC_API_KEY, OPENAI_API_KEY, "
+            "GEMINI_API_KEY, or GROQ_API_KEY"
         )
 
     s = get_settings()
@@ -131,6 +139,29 @@ async def chat_completion(
 
     last_err: Exception | None = None
     for provider in providers:
+        if provider == "anthropic":
+            try:
+                reply = await anthropic_provider.complete(messages)
+            except Exception as e:  # noqa: BLE001 — any failure hands over to the next provider
+                logger.warning(
+                    "LLM provider anthropic failed (%s: %s); trying next",
+                    type(e).__name__, str(e)[:200],
+                )
+                last_err = e
+                continue
+            if not reply.text:
+                logger.warning("LLM provider anthropic returned empty content; trying next")
+                last_err = RuntimeError("anthropic: empty response")
+                continue
+            return ChatResult(
+                text=reply.text,
+                provider="anthropic",
+                model=reply.model,
+                prompt_tokens=reply.input_tokens,
+                cached_prompt_tokens=reply.cached_input_tokens,
+                completion_tokens=reply.output_tokens,
+            )
+
         kwargs = _request_kwargs(provider, messages, temperature, json_mode)
         try:
             resp = await _client_for(provider).chat.completions.create(**kwargs)

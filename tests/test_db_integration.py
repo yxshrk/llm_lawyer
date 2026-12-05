@@ -61,7 +61,8 @@ async def case_id(db):
         await s.commit()
 
 
-async def _make_doc(case_id, *, production_type="own", chunks=((CHUNK_TEXT, VOYAGE, 0),)):
+async def _make_doc(case_id, *, production_type="own", chunks=((CHUNK_TEXT, VOYAGE, 0),),
+                    relevancy_label=None):
     async with new_session() as s:
         doc = Document(
             case_id=case_id,
@@ -69,6 +70,7 @@ async def _make_doc(case_id, *, production_type="own", chunks=((CHUNK_TEXT, VOYA
             source_type="email",
             storage_path=f"email/{uuid.uuid4()}",
             production_type=production_type,
+            relevancy_label=relevancy_label,
         )
         s.add(doc)
         await s.flush()
@@ -228,7 +230,7 @@ def scripted_llm(monkeypatch):
 
 
 async def test_redaction_run_verifies_spans_and_review_is_audited(case_id, api, scripted_llm):
-    doc_id = await _make_doc(case_id)
+    doc_id = await _make_doc(case_id, relevancy_label="relevant")
 
     run = (await api.post(f"/documents/{doc_id}/redactions/run")).json()
     assert run["created"] == 1 and run["rejected_spans"] == 1
@@ -251,7 +253,7 @@ async def test_redaction_run_verifies_spans_and_review_is_audited(case_id, api, 
 
 
 async def test_stream_and_run_share_verification(case_id, api, scripted_llm):
-    doc_id = await _make_doc(case_id)
+    doc_id = await _make_doc(case_id, relevancy_label="relevant")
     async with api.stream("POST", f"/documents/{doc_id}/redactions/stream") as resp:
         events = [json.loads(line) async for line in resp.aiter_lines() if line]
     done = next(e for e in events if e["type"] == "batch_done")

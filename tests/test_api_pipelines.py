@@ -62,8 +62,11 @@ def scripted_llm(messages: list[dict]) -> str:
     if "aggressive federal judge" in system:
         return json.dumps({"challenge_question": "Why redact this?", "suggested_answer": "PII.",
                            "legal_basis": "FRCP 5.2", "risk_flag": ""})
-    if "RESPONSIVE" in system:
-        return json.dumps({"label": "relevant", "confidence": 0.9, "reasoning": "Mentions the breach."})
+    if "first-pass document reviewer" in system:
+        return json.dumps({"label": "relevant", "issues": ["I1"], "confidence": 0.9,
+                           "evidence": [{"quote": "Incident report on the October breach",
+                                         "issue": "I1"}],
+                           "reasoning": "Reports the breach."})
     if "litigation strategist" in system:
         return json.dumps({"strengths": [{"point": "Timeline", "detail": "Clear.", "citations": [0],
                                           "confidence": 0.8}], "weaknesses": []})
@@ -167,10 +170,13 @@ async def _run_flow(api, cid: str) -> None:
     assert len(opposing) == 1
     opp_id = opposing[0]["id"]
 
-    # --- relevancy (own docs only) ---
+    # --- relevance review against the saved rubric (own docs only) ---
+    rubric = {"issues": [{"id": "I1", "title": "The October breach"}]}
+    assert (await api.put(f"/cases/{cid}/rubric", json=rubric)).status_code == 200
     rel = await _ndjson(api, f"/cases/{cid}/relevancy/stream")
     scored = [e for e in rel if e["type"] == "doc"]
     assert [e["document_id"] for e in scored] == [doc_id] and scored[0]["label"] == "relevant"
+    assert scored[0]["evidence"][0]["quote"] == "Incident report on the October breach"
 
     # --- redactions: stream, verify, accept ---
     events = await _ndjson(api, f"/documents/{doc_id}/redactions/stream")
@@ -225,3 +231,25 @@ async def _run_flow(api, cid: str) -> None:
     audit_rows = (await api.get(f"/cases/{cid}/audit")).json()
     assert audit_rows[0]["action"] == "document_deleted"
     assert any(r["action"] == "redaction_accepted" for r in audit_rows)
+
+
+async def test_upload_can_attach_a_file_to_an_email(api):
+    cid = (await api.post("/cases", json={"name": "Attachments"})).json()["id"]
+    try:
+        email = (await api.post(f"/cases/{cid}/emails", json={
+            "from_addr": "ciso@acme.test", "subject": "Report attached", "body": "See attached."
+        })).json()
+        up = await api.post(
+            "/documents",
+            files={"file": ("report.docx", _docx_bytes(),
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"case_id": cid, "email_id": email["id"]},
+        )
+        assert up.status_code == 200, up.text
+        assert up.json()["email_id"] == email["id"]
+        [listed] = (await api.get(f"/cases/{cid}/emails")).json()
+        assert [a["title"] for a in listed["attachments"]] == ["report.docx"]
+    finally:
+        async with new_session() as s:
+            await s.delete(await s.get(Case, uuid.UUID(cid)))
+            await s.commit()

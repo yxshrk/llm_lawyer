@@ -19,6 +19,7 @@ import pytest
 from llm_lawyer import config
 from llm_lawyer.bench.harness import preflight
 from llm_lawyer.db import session as db_session
+from llm_lawyer.llm import anthropic_provider
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.rag import embeddings
 
@@ -29,6 +30,7 @@ def _clear_caches() -> None:
         llm_client._client_for,
         embeddings._voyage,
         embeddings._openai,
+        anthropic_provider._client,
         db_session.get_engine,
         db_session._session_factory,
     ):
@@ -41,6 +43,9 @@ def settings(monkeypatch, tmp_path):
     """Deterministic settings with fake keys, isolated from any local .env."""
     monkeypatch.chdir(tmp_path)  # pydantic-settings reads .env from the cwd
     env = {
+        # Claude stays off unless a test turns it on, so a real key in the
+        # shell never reaches a test.
+        "ANTHROPIC_API_KEY": "",
         "OPENAI_API_KEY": "sk-test",
         "GEMINI_API_KEY": "gm-test",
         "GROQ_API_KEY": "gq-test",

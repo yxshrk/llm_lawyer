@@ -1,4 +1,4 @@
-"""CLI: ``uv run python -m llm_lawyer.bench [--check] [--out DIR]``."""
+"""CLI: ``uv run python -m llm_lawyer.bench [--check] [--only relevancy] [--out DIR]``."""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +23,11 @@ def main() -> None:
         help="preflight only — verify DB/keys/migration, do not spend tokens",
     )
     ap.add_argument(
+        "--only",
+        choices=["relevancy"],
+        help="stop after this pipeline (relevancy: ingest + relevance review only)",
+    )
+    ap.add_argument(
         "--out",
         default="bench_results",
         help="directory for JSON + Markdown reports (default: bench_results)",
@@ -44,7 +49,7 @@ def main() -> None:
     if args.check:
         raise SystemExit(0)
 
-    checks, summary = asyncio.run(run_benchmark())
+    checks, summary = asyncio.run(run_benchmark(only=args.only))
     json_path, md_path = write_reports(checks, summary, Path(args.out))
     print_summary(summary)
     print(f"[bench] reports: {json_path}  |  {md_path}")

@@ -98,7 +98,10 @@ def _embed_pinned(texts: list[str], input_type: str, model: str) -> Embeddings:
     if model == s.openai_embedding_model:
         if not s.openai_api_key:
             raise EmbeddingUnavailable(f"{model} is unavailable (no OPENAI_API_KEY)")
-        return Embeddings(_embed_openai(texts), model)
+        try:
+            return Embeddings(_embed_openai(texts), model)
+        except Exception as e:
+            raise EmbeddingUnavailable(f"{model} failed: {type(e).__name__}") from e
     raise EmbeddingUnavailable(f"unknown embedding model {model!r}")
 
 
@@ -126,6 +129,12 @@ def _embed_sync(texts: list[str], input_type: str, model: str | None) -> Embeddi
 async def embed_documents(texts: list[str], *, model: str | None = None) -> Embeddings:
     """Batch-embed texts for storage. All vectors in one call share a model."""
     return await asyncio.to_thread(_embed_sync, texts, "document", model)
+
+
+async def embed_queries(texts: list[str], *, model: str | None = None) -> Embeddings:
+    """Batch-embed search queries (Voyage embeds queries and documents
+    asymmetrically). Pass ``model`` to match the chunks being searched."""
+    return await asyncio.to_thread(_embed_sync, texts, "query", model)
 
 
 async def embed_query(text: str, *, model: str | None = None) -> tuple[list[float], str]:

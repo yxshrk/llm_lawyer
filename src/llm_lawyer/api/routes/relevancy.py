@@ -1,256 +1,475 @@
-"""Relevancy filtering (PRD §4.4).
+"""Relevance review over our own production (first pass).
 
-For each document in a case:
-  1. Build a case query from the Case Context Memo (case_summary + key_legal_issues + custom_rules).
-  2. Embed it once via Voyage.
-  3. For each document's chunks, compute cosine similarity with pgvector.
-  4. Aggregate to a doc-score (max-k mean of top chunks).
-  5. Thresholds classify the doc RELEVANT / UNCERTAIN / IRRELEVANT.
-  6. UNCERTAIN docs get a short LLM reasoning pass with top chunks + case memory.
-  7. Persist on the document row and log to the audit trail.
+``POST /cases/{case_id}/relevancy/stream?mode=pending|all``
 
-Streams NDJSON so the frontend can render per-doc progress live.
+Every own-production document is reviewed against the case's saved rubric by
+:mod:`llm_lawyer.pipelines.relevance`: the whole document is read, and the
+decision comes back with the rubric issues it bears on and verified quotes.
+
+Before review, cheap search signals (:mod:`llm_lawyer.rag.signals`) put the
+likeliest-relevant documents at the front of the queue and give the reviewer
+factual hints. They never decide a label. Documents are reviewed
+concurrently (bounded by ``llm_max_concurrency``) and streamed back as NDJSON
+in the order they finish.
+
+* ``pending`` (default) reviews documents never reviewed, or reviewed under
+  an older rubric version.
+* ``all`` reviews every document again.
+
+Either way a lawyer's decision is never overwritten, including one made while
+the run is in progress.
+
+Exact duplicates (same ``sha256``) get one decision. If a copy already has a
+lawyer's decision, or an AI decision under the current rubric, the others
+inherit it without being read. Otherwise the earliest copy is read and the
+rest inherit its decision (``relevancy_source = "duplicate"``, pointing at
+it through ``relevancy_basis_id``). Families (an email and its attachments)
+are not decided here: they are produced whole, which
+:func:`llm_lawyer.db.relevance.relevant_families` works out from the current
+decisions.
+
+Opposing counsel's production is not reviewed for relevance; it has its own
+pipeline (``opposing.py``).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
+from collections import Counter, defaultdict
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import String, any_, func, literal, or_, select, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llm_lawyer import audit
 from llm_lawyer.config import get_settings
-from llm_lawyer.db.models import Chunk, Document, Memory
+from llm_lawyer.db.models import Case, Chunk, Document
+from llm_lawyer.db.relevance import (
+    NOT_LAWYER_DECIDED,
+    latest_rubric,
+    lawyer_precedents,
+    uuid_array,
+)
 from llm_lawyer.db.session import new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
-from llm_lawyer.llm.structured import extract_json
-from llm_lawyer.rag.embeddings import EmbeddingUnavailable, embed_query
-from llm_lawyer.rag.reranker import rerank_texts
+from llm_lawyer.pipelines.relevance import Decision, document_windows, review_document
+from llm_lawyer.pipelines.rubric import Rubric, render_rubric
+from llm_lawyer.rag.signals import Signals, gather_signals
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["relevancy"])
 
-
-# Which memory kinds feed the "case query" vector for relevancy.
-#
-# Lesson learned: concatenating long memory (case_summary + rules + issues)
-# produced a giant query vector that cosine-collapsed against short chunks
-# → every doc scored 0.00–0.05. Useless for ranking.
-#
-# Now we keep the embedding query SHORT and focused on the single most
-# discriminating memory field (key_legal_issues). The full memory still
-# goes to the LLM system prompt; only the vector stays tight.
-_QUERY_KINDS = ("key_legal_issues",)
-_QUERY_MAX_CHARS = 1200
+# Documents loaded (and their reviews in flight) at a time. Bounds memory on
+# large cases; the LLM concurrency limit is separate (llm_max_concurrency).
+_PAGE_SIZE = 20
 
 
-async def _build_case_query(session: AsyncSession, case_id: uuid.UUID) -> str:
-    rows = (
-        await session.execute(
-            select(Memory).where(Memory.case_id == case_id)
+@dataclass(frozen=True)
+class _Run:
+    """Everything fixed for the duration of one review run."""
+
+    case_id: uuid.UUID
+    rubric_id: uuid.UUID  # the rubric version every decision in this run is made under
+    rubric_version: int
+    rubric: Rubric
+    system_prompt: str  # identical for every document, so it's prompt-cached
+
+    @property
+    def issue_order(self) -> list[str]:
+        return [i.id for i in self.rubric.issues]
+
+
+def _line(**event: Any) -> str:
+    """One NDJSON line of the response stream."""
+    return json.dumps(event) + "\n"
+
+
+async def _documents_to_review(
+    session: AsyncSession, case_id: uuid.UUID, rubric_id: uuid.UUID, mode: str
+) -> list[uuid.UUID]:
+    """Own-production documents a lawyer hasn't decided; in "pending" mode,
+    only those not yet reviewed under the current rubric. Upload order."""
+    stmt = select(Document.id).where(
+        Document.case_id == case_id,
+        Document.production_type == "own",
+        NOT_LAWYER_DECIDED,
+    )
+    if mode == "pending":
+        stmt = stmt.where(
+            or_(Document.relevancy_rubric_id.is_(None), Document.relevancy_rubric_id != rubric_id)
         )
-    ).scalars().all()
-    parts: list[str] = []
-    for m in rows:
-        if m.kind in _QUERY_KINDS and m.content.strip():
-            parts.append(m.content.strip())
-    query = "\n\n".join(parts) or "General case review."
-    # Keep the embedding query short — long queries dilute cosine similarity
-    # against individual email/chunk vectors. Full memory goes to the LLM.
-    if len(query) > _QUERY_MAX_CHARS:
-        query = query[:_QUERY_MAX_CHARS]
-    return query
+    return list((await session.execute(stmt.order_by(Document.created_at))).scalars())
 
 
-def _aggregate_score(distances: list[float], top_k: int = 5) -> float:
-    """Given cosine distances (lower=closer), return a 0..1 score.
-    Uses mean of top-k distances → similarity."""
-    if not distances:
-        return 0.0
-    top = sorted(distances)[:top_k]
-    mean_dist = sum(top) / len(top)
-    return max(0.0, min(1.0, 1.0 - mean_dist))
+async def _titles(session: AsyncSession, ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str]:
+    """Document titles, for the stream events. Deleted documents are absent."""
+    rows = await session.execute(
+        select(Document.id, Document.title).where(Document.id == any_(uuid_array(ids)))
+    )
+    return dict(rows.tuples().all())
+
+
+async def _load_windows(
+    session: AsyncSession, ids: Sequence[uuid.UUID], window_tokens: int
+) -> dict[uuid.UUID, list[str]]:
+    """Each document's text as review windows. Selects chunk text only, never
+    the embedding vectors."""
+    chunks: dict[uuid.UUID, list[Any]] = defaultdict(list)
+    rows = await session.execute(
+        select(Chunk.document_id, Chunk.ordinal, Chunk.text, Chunk.token_count)
+        .where(Chunk.document_id == any_(uuid_array(ids)))
+        .order_by(Chunk.document_id, Chunk.ordinal)
+    )
+    for row in rows:
+        chunks[row.document_id].append(row)
+    return {doc_id: document_windows(chunks[doc_id], window_tokens) for doc_id in ids}
+
+
+@dataclass
+class _Plan:
+    """Which documents get read, and which inherit an exact duplicate's decision."""
+
+    review: list[uuid.UUID]
+    # Inherit from a copy decided before this run (by a lawyer, or by the AI
+    # under the current rubric): no reading needed.
+    copy_now: dict[uuid.UUID, uuid.UUID]
+    # Inherit from a copy read in this run, once its decision is saved.
+    copy_after: dict[uuid.UUID, list[uuid.UUID]]
+
+    @property
+    def duplicates(self) -> int:
+        return len(self.copy_now) + sum(map(len, self.copy_after.values()))
+
+
+async def _plan(session: AsyncSession, run: _Run, doc_ids: list[uuid.UUID]) -> _Plan:
+    """Group the run's documents by content hash so each text is read once."""
+    shas = dict(
+        (
+            await session.execute(
+                select(Document.id, Document.sha256).where(Document.id == any_(uuid_array(doc_ids)))
+            )
+        ).tuples().all()
+    )
+    in_run = set(doc_ids)
+
+    # 1. Copies already decided outside this run: one decision per hash that
+    #    the run's copies can reuse without being read.
+    reusable: dict[str, uuid.UUID] = {}  # sha256 -> document whose decision to reuse
+    wanted = {sha for sha in shas.values() if sha}
+    if wanted:
+        decided = await session.execute(
+            select(Document.id, Document.sha256, Document.relevancy_source,
+                   Document.relevancy_rubric_id)
+            .where(
+                Document.case_id == run.case_id,
+                Document.production_type == "own",
+                Document.sha256 == any_(literal(sorted(wanted), ARRAY(String))),
+                Document.relevancy_label.is_not(None),
+            )
+            # A lawyer's decision wins over the AI's; then the oldest copy.
+            .order_by((Document.relevancy_source != "lawyer"), Document.created_at)
+        )
+        for doc_id, sha, source, rubric_id in decided:
+            if doc_id in in_run or sha in reusable:
+                continue  # being re-reviewed now, or the hash already has a source
+            # A lawyer's decision always holds; an AI one only if it was made
+            # under the current rubric (older ones are out of date).
+            if source == "lawyer" or rubric_id == run.rubric_id:
+                reusable[sha] = doc_id
+
+    # 2. Everything else: read the first copy of each text, and have the
+    #    other copies follow it once it's decided.
+    plan = _Plan([], {}, {})
+    first_copy: dict[str, uuid.UUID] = {}  # sha256 -> the copy that gets read
+    for doc_id in doc_ids:  # upload order, so the earliest copy is the one read
+        sha = shas.get(doc_id)
+        if sha in reusable:
+            plan.copy_now[doc_id] = reusable[sha]
+        elif sha in first_copy:
+            plan.copy_after[first_copy[sha]].append(doc_id)
+        else:
+            plan.review.append(doc_id)
+            if sha:
+                first_copy[sha] = doc_id
+                plan.copy_after[doc_id] = []
+    return plan
+
+
+async def _save(
+    session: AsyncSession,
+    run: _Run,
+    doc_id: uuid.UUID,
+    decision: Decision,
+    parts: int,
+    signals: Signals | None = None,
+) -> bool:
+    """Persist an AI decision unless, since the page was loaded, a lawyer has
+    decided the document or it has been deleted."""
+    # A conditional UPDATE rather than load-modify-save: the WHERE clause
+    # re-checks "not decided by a lawyer" at the moment of writing, so a
+    # lawyer's decision made while the LLM was thinking always wins.
+    result = await session.execute(
+        update(Document)
+        .where(Document.id == doc_id, NOT_LAWYER_DECIDED)
+        .values(
+            relevancy_label=decision.label,
+            relevancy_score=decision.confidence,
+            relevancy_reasoning=decision.reasoning,
+            relevancy_issues=decision.issues,
+            relevancy_evidence=[e.as_dict() for e in decision.evidence],
+            relevancy_source="ai",
+            relevancy_basis_id=None,  # read directly, not copied from a duplicate
+            relevancy_ai_label=decision.label,  # kept even if a lawyer later overrules
+            relevancy_signals=signals.as_dict() if signals else None,
+            relevancy_rubric_id=run.rubric_id,
+            relevancy_classified_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:  # no row matched: lawyer-decided or deleted
+        await session.rollback()
+        return False
+    # The audit row records the whole decision, so the trail shows what the
+    # AI said and why even after the document's row is overwritten.
+    await audit.log_event(
+        session,
+        action="relevancy_classified",
+        case_id=run.case_id,
+        document_id=doc_id,
+        actor="ai",
+        summary=f"{decision.label} · {', '.join(decision.issues) or 'no issues'}",
+        metadata={
+            "label": decision.label,
+            "confidence": decision.confidence,
+            "issues": decision.issues,
+            "evidence": [e.as_dict() for e in decision.evidence],
+            "rubric_version": run.rubric_version,
+            "rejected_quotes": decision.rejected_quotes,
+            "parts": parts,
+        },
+    )
+    await session.commit()
+    return True
+
+
+async def _copy(
+    session: AsyncSession, run: _Run, target: uuid.UUID, basis_id: uuid.UUID
+) -> Document | None:
+    """Give ``target`` the decision of its exact duplicate ``basis_id``.
+    Returns the basis, or None if there was nothing to copy or the target
+    was decided by a lawyer (or deleted) meanwhile."""
+    # Lock the basis: a lawyer deciding it meanwhile would copy their decision
+    # to this target too, and must land after (not under) this copy.
+    basis = (
+        await session.execute(
+            select(Document)
+            .where(Document.id == basis_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if basis is None or basis.relevancy_label is None:
+        await session.rollback()
+        return None
+    # Point at the original decision, not at another copy of it.
+    origin = basis.relevancy_basis_id if basis.relevancy_source == "duplicate" else basis.id
+    result = await session.execute(
+        update(Document)
+        .where(Document.id == target, NOT_LAWYER_DECIDED)
+        .values(
+            relevancy_label=basis.relevancy_label,
+            relevancy_score=basis.relevancy_score,
+            relevancy_reasoning=basis.relevancy_reasoning,
+            relevancy_issues=basis.relevancy_issues,
+            relevancy_evidence=basis.relevancy_evidence,
+            relevancy_source="duplicate",
+            # A copy of a lawyer's decision was never an AI decision.
+            relevancy_ai_label=basis.relevancy_ai_label if basis.relevancy_source != "lawyer" else None,
+            relevancy_basis_id=origin or basis.id,
+            relevancy_signals=None,
+            relevancy_rubric_id=run.rubric_id,
+            relevancy_classified_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await session.rollback()
+        return None
+    await audit.log_event(
+        session,
+        action="relevancy_classified",
+        case_id=run.case_id,
+        document_id=target,
+        actor="ai",
+        summary=f"{basis.relevancy_label} · exact duplicate of {basis.title}",
+        metadata={
+            "label": basis.relevancy_label,
+            "duplicate_of": str(origin or basis.id),
+            "basis_source": basis.relevancy_source,
+            "rubric_version": run.rubric_version,
+        },
+    )
+    await session.commit()
+    return basis
+
+
+async def _events(run: _Run, doc_ids: list[uuid.UUID], skipped: int) -> AsyncIterator[str]:
+    """The review run, as NDJSON lines:
+
+    1. plan exact duplicates (each text is read once);
+    2. hand out decisions that need no reading (copies of decided duplicates);
+    3. gather search signals and order the queue, likeliest-relevant first;
+    4. review page by page, concurrently, streaming each result as it lands.
+    """
+    s = get_settings()
+    semaphore = asyncio.Semaphore(s.llm_max_concurrency)  # max LLM calls in flight
+    counts: Counter[str] = Counter()  # totals for the final "done" event
+
+    async with new_session() as session:
+        # Steps 1 and 2: duplicates.
+        plan = await _plan(session, run, doc_ids)
+        titles = await _titles(session, doc_ids)
+        yield _line(type="started", total=len(doc_ids), skipped=skipped,
+                    duplicates=plan.duplicates, rubric_version=run.rubric_version)
+
+        async def copies(targets: list[uuid.UUID], basis_id: uuid.UUID) -> AsyncIterator[str]:
+            """Copy ``basis_id``'s decision to each target and stream the result."""
+            for target in targets:
+                base = {"type": "doc", "document_id": str(target), "title": titles.get(target)}
+                basis = await _copy(session, run, target, basis_id)
+                if basis is None:
+                    counts["skipped"] += 1
+                    yield _line(**base, skipped="decided by a lawyer or deleted during the run")
+                    continue
+                counts[basis.relevancy_label] += 1
+                counts["duplicates"] += 1
+                yield _line(
+                    **base,
+                    label=basis.relevancy_label,
+                    confidence=basis.relevancy_score,
+                    issues=basis.relevancy_issues or [],
+                    evidence=basis.relevancy_evidence or [],
+                    reasoning=basis.relevancy_reasoning,
+                    duplicate_of=str(basis.id),
+                )
+
+        for target, basis_id in plan.copy_now.items():
+            async for line in copies([target], basis_id):
+                yield line
+
+        # Step 3: signals decide the order of the queue, never a label.
+        signals = await gather_signals(session, plan.review, run.rubric)
+        # Likeliest-relevant first; ties keep upload order (sort is stable).
+        queue = sorted(plan.review, key=lambda d: signals[d].priority, reverse=True)
+
+        async def review(doc_id: uuid.UUID, windows: list[str]):
+            """Review one document; returns (id, number of windows, decision)."""
+            decision = await review_document(
+                system_prompt=run.system_prompt,
+                title=titles.get(doc_id, ""),
+                windows=windows,
+                issue_order=run.issue_order,
+                semaphore=semaphore,
+                hints=signals[doc_id].hints(),
+            )
+            return doc_id, len(windows), decision
+
+        # Step 4: review. Each page's documents run concurrently (the
+        # semaphore caps LLM calls) and are saved and streamed in the order
+        # they finish, so the UI fills in live.
+        for start in range(0, len(queue), _PAGE_SIZE):
+            page = queue[start:start + _PAGE_SIZE]
+            windows = await _load_windows(session, page, s.relevance_window_tokens)
+            tasks = [asyncio.create_task(review(d, windows[d])) for d in page if d in titles]
+            try:
+                for next_done in asyncio.as_completed(tasks):
+                    doc_id, parts, decision = await next_done
+                    base = {"type": "doc", "document_id": str(doc_id), "title": titles[doc_id]}
+                    duplicates = plan.copy_after.get(doc_id, [])
+                    if decision.error:
+                        # Nothing was read, so nothing is recorded; the next
+                        # "pending" run picks the document (and copies) up again.
+                        counts["failed"] += 1 + len(duplicates)
+                        yield _line(**base, error=decision.error)
+                        for dup in duplicates:
+                            yield _line(type="doc", document_id=str(dup), title=titles.get(dup),
+                                        error="its exact duplicate could not be reviewed")
+                        continue
+                    if not await _save(session, run, doc_id, decision, parts, signals[doc_id]):
+                        counts["skipped"] += 1
+                        yield _line(**base, skipped="decided by a lawyer or deleted during the run")
+                    else:
+                        counts[decision.label] += 1
+                        yield _line(
+                            **base,
+                            label=decision.label,
+                            confidence=decision.confidence,
+                            issues=decision.issues,
+                            evidence=[e.as_dict() for e in decision.evidence],
+                            reasoning=decision.reasoning,
+                            parts=parts,
+                            signals=signals[doc_id].as_dict(),
+                        )
+                    # The copies follow whatever the document now says, even
+                    # if a lawyer decided it mid-run.
+                    async for line in copies(duplicates, doc_id):
+                        yield line
+            finally:
+                # On client disconnect, stop paying for reviews nobody will see.
+                for t in tasks:
+                    t.cancel()
+
+    yield _line(type="done", total=len(doc_ids), **counts)
 
 
 @router.post("/cases/{case_id}/relevancy/stream")
-async def stream_relevancy(case_id: uuid.UUID):
-    """Score every document in the case. Stream per-doc results."""
-
-    async def gen():
-        async with new_session() as session:
-            s = get_settings()
-            case_query = await _build_case_query(session, case_id)
-            yield json.dumps({
-                "type": "started",
-                "case_id": str(case_id),
-                "query_preview": case_query[:160],
-            }) + "\n"
-
-            # The case query is embedded once per embedding model in use, so
-            # each document is scored against a vector from its own space.
-            qvecs: dict[str, list[float] | None] = {}
-
-            async def query_vector(model: str) -> list[float] | None:
-                if model not in qvecs:
-                    try:
-                        qvecs[model], _ = await embed_query(case_query, model=model)
-                    except EmbeddingUnavailable as e:
-                        logger.warning("relevancy: cannot embed query with %s: %s", model, e)
-                        qvecs[model] = None
-                return qvecs[model]
-
-            # Only classify "own" documents; opposing production is not culled
-            # for relevancy (PRD §4.7 is a separate pipeline).
-            docs = list(
-                (
-                    await session.execute(
-                        select(Document)
-                        .where(
-                            Document.case_id == case_id,
-                            Document.production_type == "own",
-                        )
-                        .order_by(Document.created_at.desc())
-                    )
-                ).scalars().all()
+async def stream_relevancy(
+    case_id: uuid.UUID, mode: Literal["pending", "all"] = "pending"
+) -> StreamingResponse:
+    # Everything that can fail fast is checked before streaming starts, so
+    # it surfaces as a real HTTP status rather than a mid-stream event.
+    async with new_session() as session:
+        if await session.get(Case, case_id) is None:
+            raise HTTPException(404, "Case not found")
+        rubric_row = await latest_rubric(session, case_id)
+        if rubric_row is None:
+            raise HTTPException(409, "Save a relevance rubric for this case first")
+        if not llm_client.configured_providers():
+            raise HTTPException(503, "No LLM provider is configured")
+        doc_ids = await _documents_to_review(session, case_id, rubric_row.id, mode)
+        own_total = (
+            await session.execute(
+                select(func.count()).select_from(Document).where(
+                    Document.case_id == case_id, Document.production_type == "own"
+                )
             )
-            yield json.dumps({"type": "stage", "stage": "scoring", "doc_count": len(docs)}) + "\n"
+        ).scalar_one()
+        memory = await PROMPTS.load_memory_context(session, case_id)
+        precedents = await lawyer_precedents(session, case_id)
 
-            # Render LLM system prompt once (used only for UNCERTAIN docs).
-            memory_ctx = await PROMPTS.load_memory_context(session, case_id)
-            relevancy_system = PROMPTS.render(PROMPTS.RELEVANCY_SYSTEM, memory_ctx)
-
-            for d in docs:
-                # A document is embedded in one call, so its chunks share a model.
-                model = (
-                    await session.execute(
-                        select(Chunk.embedding_model)
-                        .where(Chunk.document_id == d.id, Chunk.embedding.is_not(None))
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                qvec = await query_vector(model) if model else None
-                rows = []
-                if qvec is not None:
-                    distance = Chunk.embedding.cosine_distance(qvec).label("distance")
-                    rows = (
-                        await session.execute(
-                            select(Chunk, distance)
-                            .where(Chunk.document_id == d.id, Chunk.embedding_model == model)
-                            .order_by(distance)
-                            .limit(20)
-                        )
-                    ).all()
-                if not rows:
-                    # Unscored is not the same as irrelevant: if the embedder is
-                    # down, hand the document to the lawyer ("uncertain") rather
-                    # than silently culling it. Nothing is persisted either way.
-                    yield json.dumps({
-                        "type": "doc",
-                        "document_id": str(d.id),
-                        "title": d.title,
-                        "label": "irrelevant" if model is None else "uncertain",
-                        "score": 0.0,
-                        "reasoning": (
-                            "No indexed content." if model is None
-                            else f"Not scored: embedding model {model} is unavailable."
-                        ),
-                    }) + "\n"
-                    continue
-
-                distances = [float(r[1]) for r in rows]
-                score = _aggregate_score(distances)
-
-                # Rerank top candidates for a more accurate borderline score.
-                # rerank_texts degrades to input order on its own when Voyage is down.
-                top_texts = [r[0].text for r in rows[:10]]
-                top_for_llm = await rerank_texts(
-                    case_query, top_texts, get_text=lambda t: t, top_k=5
-                )
-
-                # Threshold band is the starting position; LLM always writes the
-                # "why" (PRD §4.4 requires plain-English reasoning for every
-                # classification, not just UNCERTAIN).
-                if score >= s.relevancy_high_threshold:
-                    label = "relevant"
-                elif score < s.relevancy_low_threshold:
-                    label = "irrelevant"
-                else:
-                    label = "uncertain"
-
-                fallback_reason = f"Semantic similarity {score:.2f} vs. case context."
-                reasoning = fallback_reason
-                # The displayed score is the LLM's confidence in the label
-                # (meaningful to a lawyer). Cosine stays as the seed/fallback.
-                display_score = score
-                user_content = (
-                    f"Document title: {d.title}\n"
-                    f"Retrieval score (cosine): {score:.3f}\n"
-                    f"Preliminary band from cosine threshold: {label.upper()}\n\n"
-                    f"Top passages from this document:\n\n"
-                    + "\n\n".join(f"— {t[:400]}" for t in top_for_llm)
-                )
-                try:
-                    llm_result = await llm_client.chat_completion(
-                        [
-                            {"role": "system", "content": relevancy_system},
-                            {"role": "user", "content": user_content},
-                        ],
-                        task="structured",
-                        json_mode=True,
-                    )
-                    data = extract_json(llm_result.text) or {}
-                    if isinstance(data, dict):
-                        lbl = str(data.get("label", label)).lower().strip()
-                        if lbl in {"relevant", "uncertain", "irrelevant"}:
-                            label = lbl
-                        r_text = str(data.get("reasoning", "")).strip()
-                        if r_text:
-                            reasoning = r_text[:2000]
-                        conf = data.get("confidence")
-                        if isinstance(conf, (int, float)):
-                            display_score = max(0.0, min(1.0, float(conf)))
-                except Exception as e:
-                    logger.warning("LLM relevancy reasoning failed: %s", e)
-
-                d.relevancy_label = label
-                d.relevancy_score = display_score
-                d.relevancy_reasoning = reasoning
-                d.relevancy_classified_at = datetime.now(UTC)
-
-                # Audit logs the LLM confidence the UI shows, plus the raw
-                # cosine as a debug field — keeps the CSV export and the
-                # docs table in agreement on what "score" means.
-                await audit.log_event(
-                    session,
-                    action="relevancy_classified",
-                    case_id=case_id,
-                    document_id=d.id,
-                    actor="ai",
-                    summary=f"{label} (conf={display_score:.2f})",
-                    metadata={
-                        "confidence": display_score,
-                        "cosine": score,
-                        "label": label,
-                    },
-                )
-                await session.commit()
-
-                yield json.dumps({
-                    "type": "doc",
-                    "document_id": str(d.id),
-                    "title": d.title,
-                    "label": label,
-                    "score": display_score,
-                    "cosine": score,
-                    "reasoning": reasoning,
-                }) + "\n"
-
-            yield json.dumps({"type": "done", "total": len(docs)}) + "\n"
-
-    return StreamingResponse(gen(), media_type="application/x-ndjson")
+    rubric = Rubric.model_validate(rubric_row.content)
+    run = _Run(
+        case_id=case_id,
+        rubric_id=rubric_row.id,
+        rubric_version=rubric_row.version,
+        rubric=rubric,
+        # One system prompt for the whole run: byte-identical across documents,
+        # so providers can serve it from the prompt cache after the first call.
+        system_prompt=PROMPTS.render(
+            PROMPTS.RELEVANCE_REVIEW_SYSTEM,
+            {**memory, "rubric": render_rubric(rubric), "precedents": precedents},
+        ),
+    )
+    return StreamingResponse(
+        _events(run, doc_ids, skipped=own_total - len(doc_ids)),
+        media_type="application/x-ndjson",
+    )

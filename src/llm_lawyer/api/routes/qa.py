@@ -26,6 +26,7 @@ from sqlalchemy import delete, select
 
 from llm_lawyer import audit
 from llm_lawyer.db.models import Case, Document, Redaction, RedactionChallenge
+from llm_lawyer.db.relevance import in_production
 from llm_lawyer.db.session import SessionDep, new_session
 from llm_lawyer.llm import client as llm_client
 from llm_lawyer.llm import prompts as PROMPTS
@@ -210,7 +211,7 @@ async def run_qa(case_id: uuid.UUID):
                 .join(Document, Document.id == Redaction.document_id)
                 .where(
                     Document.case_id == case_id,
-                    Document.production_type == "own",
+                    in_production(),  # a document no longer produced isn't challenged
                     Redaction.status.in_(["accepted", "modified"]),
                 )
                 .order_by(Redaction.confidence.asc().nulls_last())

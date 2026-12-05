@@ -64,7 +64,7 @@ class ChatOut(BaseModel):
 @router.post("", response_model=ChatOut)
 async def chat(body: ChatIn, session: SessionDep) -> ChatOut:
     if not llm_client.configured_providers():
-        raise HTTPException(503, "No LLM provider configured (openai/gemini/groq)")
+        raise HTTPException(503, "No LLM provider configured (anthropic/openai/gemini/groq)")
     if body.document_id is None and body.case_id is None:
         raise HTTPException(422, "Scope the chat with document_id or case_id")
 
