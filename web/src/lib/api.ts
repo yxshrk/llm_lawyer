@@ -8,6 +8,26 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * An ApiError from a failed response, with FastAPI's `detail` as the message
+ * ("No LLM provider is configured (503)") rather than the raw JSON body.
+ */
+async function httpError(res: Response): Promise<ApiError> {
+  const text = await res.text().catch(() => "");
+  let detail: string = text || res.statusText;
+  try {
+    const body = JSON.parse(text) as { detail?: unknown };
+    if (typeof body.detail === "string") detail = body.detail;
+    else if (Array.isArray(body.detail)) {
+      // Validation errors (422): a list of {loc, msg}.
+      detail = body.detail.map((d: { msg?: string }) => d.msg ?? JSON.stringify(d)).join("; ");
+    }
+  } catch {
+    // Not JSON: keep the text as it is.
+  }
+  return new ApiError(res.status, `${detail} (${res.status})`);
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
     ...init,
@@ -16,10 +36,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       ...(init.headers ?? {}),
     },
   });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new ApiError(res.status, `${res.status} ${res.statusText}: ${text}`);
-  }
+  if (!res.ok) throw await httpError(res);
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
@@ -232,10 +249,8 @@ async function* ndjsonStream<E extends { type: string } = StreamEvent>(
   init: RequestInit = {},
 ): AsyncGenerator<E> {
   const res = await fetch(url, init);
-  if (!res.ok || !res.body) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`${res.status}: ${text}`);
-  }
+  if (!res.ok) throw await httpError(res);
+  if (!res.body) throw new ApiError(res.status, "Empty response stream");
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -361,7 +376,9 @@ export type RelevanceStreamEvent =
 
 /** Case-level redaction run: per-document redaction events tagged with document_id. */
 export type CaseRedactionEvent =
-  | { type: "started"; documents: number; not_in_production: number }
+  // The run's own start; each document's start carries its document_id.
+  | { type: "started"; documents: number; not_in_production: number; document_id?: undefined }
+  | { type: "started"; document_id: string; total_batches: number; chunk_count: number }
   | { type: "document"; document_id: string; title: string; position: number }
   | { type: "redaction"; document_id: string; redaction: Redaction }
   | { type: "batch_start"; document_id: string; batch: number; total_batches: number }

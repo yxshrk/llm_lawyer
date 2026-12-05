@@ -192,7 +192,7 @@ export default function CasePage() {
     let current = "";
     try {
       for await (const ev of api.streamCaseRedactions(caseId)) {
-        if (ev.type === "started") {
+        if (ev.type === "started" && ev.document_id === undefined) {
           pushEvent({
             kind: "info",
             label: `${ev.documents} produced document(s) to redact`,
@@ -377,7 +377,8 @@ function DocRow({
           >
             📄 {d.title}
           </Link>
-          {d.email_id && (
+          {/* An email's own body has email_id too; only other files are attachments. */}
+          {d.email_id && d.source_type !== "email" && (
             <span className="ml-2 text-[10px] text-muted">(email attachment)</span>
           )}
         </td>
@@ -417,14 +418,16 @@ function DocRow({
         <tr>
           <td colSpan={7} className="px-4 pb-3 bg-stone-50">
             <div className="text-xs border-l-4 border-accent bg-white rounded p-3 text-stone-700">
-              <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
-                {d.relevancy_source === "lawyer"
-                  ? "Lawyer decision"
-                  : d.relevancy_source === "duplicate"
-                  ? `Copied from exact duplicate${basisTitle ? ` “${basisTitle}”` : ""}`
-                  : "AI reviewer"}
-                {d.relevancy_score != null && <> · {Math.round(d.relevancy_score * 100)}% confident</>}
-              </div>
+              {d.relevancy_label && (
+                <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
+                  {d.relevancy_source === "lawyer"
+                    ? "Lawyer decision"
+                    : d.relevancy_source === "duplicate"
+                    ? `Copied from exact duplicate${basisTitle ? ` “${basisTitle}”` : ""}`
+                    : "AI reviewer"}
+                  {d.relevancy_score != null && <> · {Math.round(d.relevancy_score * 100)}% confident</>}
+                </div>
+              )}
               {d.relevancy_reasoning}
               {!!d.relevancy_evidence?.length && (
                 <ul className="mt-2 space-y-1">
@@ -493,7 +496,7 @@ function LawyerDecision({
   };
 
   return (
-    <div className="mt-3 pt-3 border-t border-line">
+    <div className="mt-3 pt-3 border-t border-line first:mt-0 first:pt-0 first:border-t-0">
       <div className="text-[10px] uppercase tracking-wider text-muted mb-1">
         {d.relevancy_source === "lawyer" ? "Change your decision" : "Your decision"}
       </div>

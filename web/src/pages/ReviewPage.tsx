@@ -284,7 +284,9 @@ export default function ReviewPage() {
           </div>
           {redactions.length === 0 && !runningReds ? (
             <div className="p-6 text-sm text-muted">
-              No redactions yet. Click “Run Redaction Analysis”.
+              {doc.in_production === false
+                ? "Not in production, so not redacted. Decide its relevance first."
+                : "No redactions yet. Click “Run Redaction Analysis”."}
             </div>
           ) : (
             <div className="divide-y divide-line">
