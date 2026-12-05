@@ -555,8 +555,9 @@ async def test_lawyer_decision_keeps_what_the_ai_said(api, llm, case_id):
     await _doc(case_id, "new", TRANSFER)
     await _review(api, case_id)
     system = llm.calls[-1][0]["content"]
-    assert ('- "vacation": reviewer said not relevant; lawyer decided relevant. '
+    assert ("- Reviewer said not relevant; lawyer decided relevant. "
             "Lawyer's reason: The villa was paid from the diverted funds.") in system
+    assert "vacation" not in system  # titles are untrusted; never in the system prompt
 
 
 async def test_confirming_the_ai_keeps_its_quotes(api, llm, case_id):

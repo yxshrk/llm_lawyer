@@ -55,28 +55,30 @@ async def relevant_families(session: AsyncSession, case_id: uuid.UUID) -> set[uu
 
 
 async def lawyer_precedents(session: AsyncSession, case_id: uuid.UUID, limit: int = 5) -> str:
-    """Recent lawyer decisions that differ from what the AI said, as prompt
-    text. Titles are document metadata (untrusted), so they are flattened and
-    truncated; the reasons are the lawyer's own words."""
+    """Recent lawyer decisions that overruled the AI, as prompt text.
+
+    Only the lawyer's own words and the two labels go in. Document titles
+    (email subjects, filenames) are untrusted and this text sits in the
+    system prompt of every review in the run, so they are left out.
+    Overrulings without a reason teach nothing and are skipped.
+    """
     rows = await session.execute(
-        select(Document.title, Document.relevancy_ai_label, Document.relevancy_label,
-               Document.relevancy_reasoning)
+        select(Document.relevancy_ai_label, Document.relevancy_label, Document.relevancy_reasoning)
         .where(
             Document.case_id == case_id,
             Document.production_type == "own",
             Document.relevancy_source == "lawyer",
             Document.relevancy_ai_label.is_not(None),
             Document.relevancy_ai_label != Document.relevancy_label,
+            Document.relevancy_reasoning.is_not(None),
         )
         .order_by(Document.relevancy_classified_at.desc())
         .limit(limit)
     )
     names = {"uncertain": "needs review", "irrelevant": "not relevant", "relevant": "relevant"}
-    lines = []
-    for title, ai_label, label, reason in rows:
-        safe_title = " ".join(title.split())[:120].replace('"', "'")
-        line = f'- "{safe_title}": reviewer said {names[ai_label]}; lawyer decided {names[label]}.'
-        if reason:
-            line += f" Lawyer's reason: {' '.join(reason.split())[:300]}"
-        lines.append(line)
+    lines = [
+        f"- Reviewer said {names[ai_label]}; lawyer decided {names[label]}. "
+        f"Lawyer's reason: {' '.join(reason.split())[:300]}"
+        for ai_label, label, reason in rows
+    ]
     return "\n".join(lines) or "(none yet)"
